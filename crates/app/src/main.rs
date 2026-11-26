@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use camwall::engine::spawn_engine;
+use camwall::engine::{spawn_engine, ENGINE_THREAD};
 use camwall_core::alexa::devices::devices;
 use camwall_core::alexa::server::run_bridge;
 use camwall_core::config;
@@ -27,6 +27,8 @@ async fn main() {
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
         )
         .init();
+    // Only errors before the engine thread exists come back here; once it
+    // runs, `run` leaves through `exit_now`.
     let code = run().await;
     std::process::exit(code);
 }
@@ -70,6 +72,7 @@ async fn run() -> i32 {
         event_tx.clone(),
         view_rx.clone(),
     ));
+    exit_on_engine_panic();
     let handle = spawn_engine(cfg, size, view_rx, event_tx);
 
     let (mut term, mut int) = match (
@@ -79,7 +82,7 @@ async fn run() -> i32 {
         (Ok(t), Ok(i)) => (t, i),
         _ => {
             error!("failed to install signal handlers");
-            return 1;
+            exit_now(1);
         }
     };
     let engine = tokio::task::spawn_blocking(move || handle.join());
@@ -94,17 +97,36 @@ async fn run() -> i32 {
                 Ok(Err(_)) => error!("video engine panicked"),
                 Err(e) => error!("video engine wait failed: {e}"),
             }
-            1
+            exit_now(1)
         }
     }
 }
 
-/// Exit immediately: tearing down GL elements under KMS can hang, and running
-/// atexit handlers while GL threads are live can segfault (exit 139), so use
-/// `_exit` and skip both. Logging is line-buffered, so nothing is lost.
-/// The engine thread is deliberately not joined.
+/// A panic on the engine thread exits the process at once (after the usual
+/// panic message): unwinding would drop the pipeline, and finalizing GL
+/// elements can hang under KMS before `join` ever returns.
+fn exit_on_engine_panic() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        default_hook(info);
+        if std::thread::current().name() == Some(ENGINE_THREAD) {
+            error!("video engine panicked");
+            exit_now(1);
+        }
+    }));
+}
+
 fn shutdown() -> ! {
     info!("shutting down");
+    exit_now(0)
+}
+
+/// Exit immediately with `code`. Once the engine thread exists every exit
+/// goes through here: tearing down GL elements under KMS can hang, and
+/// running atexit handlers while GL threads are live can segfault (exit
+/// 139), so use `_exit` and skip both. Logging is line-buffered, so nothing
+/// is lost. The engine thread is deliberately not joined.
+fn exit_now(code: i32) -> ! {
     // SAFETY: _exit is always safe to call; it terminates without unwinding.
-    unsafe { libc::_exit(0) }
+    unsafe { libc::_exit(code) }
 }

@@ -41,11 +41,15 @@ use camwall_core::video::watchdog::{
     backoff_reset_due, BufferClock, OutputCheck, OutputGuard, OUTPUT_STALL_FATAL,
 };
 
+/// Name of the thread that owns the pipeline and runs its main loop.
+pub const ENGINE_THREAD: &str = "camwall-video";
 const MAX_TILES: usize = 4;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const WATCHDOG_PERIOD: Duration = Duration::from_secs(1);
 /// With `CAMWALL_DEBUG_COUNTS=1`, log element counts every this many ticks.
 const DEBUG_COUNTS_TICKS: u64 = 5;
+/// `CAMWALL_FAULT` injects its fault this long after PLAYING.
+const FAULT_DELAY: Duration = Duration::from_secs(5);
 const Z_TILE: u32 = 1;
 const Z_STRETCHED_SUB: u32 = 10;
 const Z_MAIN: u32 = 20;
@@ -135,7 +139,9 @@ enum Internal {
 /// Start the engine. Must be called from inside a Tokio runtime. The thread
 /// returns `Err` if the pipeline cannot be built or started or hits a fatal
 /// error (one outside every camera branch), and `Ok` once the `views` sender
-/// is dropped and the pipeline has been stopped.
+/// is dropped and the pipeline has been stopped. On `Err` the pipeline is
+/// abandoned, not stopped (stopping it can hang under KMS), so the caller
+/// should exit the process promptly.
 pub fn spawn_engine(
     config: Config,
     display: (u32, u32),
@@ -157,7 +163,7 @@ pub fn spawn_engine_with_stats(
     let stats = Arc::new(EngineStats::default());
     let thread_stats = stats.clone();
     let handle = std::thread::Builder::new()
-        .name("camwall-video".into())
+        .name(ENGINE_THREAD.into())
         .spawn(move || run(config, display, view_rx, status, thread_stats))
         .expect("cannot spawn camwall-video thread");
     (handle, stats)
@@ -221,7 +227,8 @@ fn run_in_context(
         .map_err(|e| format!("cannot watch the pipeline bus: {e}"))?;
 
     if let Err(e) = pipeline.set_state(gst::State::Playing) {
-        let _ = pipeline.set_state(gst::State::Null);
+        // No set_state(Null) here either: see the fatal path below.
+        abandon(&engine);
         return Err(format!("video pipeline failed to start: {e}"));
     }
     let (width, height) = display;
@@ -246,12 +253,23 @@ fn run_in_context(
     });
 
     main_loop.run();
-    let mut engine = engine.borrow_mut();
-    engine.shutdown();
-    match engine.fatal.take() {
-        Some(e) => Err(e),
-        None => Ok(()),
+    let fatal = engine.borrow_mut().fatal.take();
+    if let Some(e) = fatal {
+        // Fatal: return at once without touching GStreamer. Stopping the
+        // pipeline (set_state(Null)) can hang under KMS, which would keep the
+        // process alive and stop systemd from restarting it. The caller exits
+        // the process right away.
+        abandon(&engine);
+        return Err(e);
     }
+    engine.borrow_mut().shutdown();
+    Ok(())
+}
+
+/// Leak the engine (and with it the pipeline) so nothing finalizes GL
+/// elements on the way out of the thread; the process is about to exit.
+fn abandon(engine: &Rc<RefCell<Engine>>) {
+    std::mem::forget(engine.clone());
 }
 
 fn on_bus_message(engine: &Weak<RefCell<Engine>>, msg: &gst::Message) {
@@ -464,6 +482,42 @@ impl Engine {
         }));
         self.start_probes();
         self.update_stats();
+        self.arm_fault_hook();
+    }
+
+    /// Test hook: with `CAMWALL_FAULT=sink-error`, post an error on the bus
+    /// as if from the sink [`FAULT_DELAY`] after PLAYING. This drives the real
+    /// fatal classification and exit path.
+    fn arm_fault_hook(&self) {
+        let Ok(fault) = std::env::var("CAMWALL_FAULT") else {
+            return;
+        };
+        if fault != "sink-error" {
+            tracing::warn!("ignoring unknown CAMWALL_FAULT={fault:?}");
+            return;
+        }
+        tracing::warn!(
+            "CAMWALL_FAULT=sink-error is set: injecting a sink error in {}s (testing only)",
+            FAULT_DELAY.as_secs()
+        );
+        // The source fires once and is never cancelled; it dies with the loop.
+        let _ = self.add_timeout(FAULT_DELAY, |engine| {
+            match (engine.pipeline.by_name("sink"), engine.pipeline.bus()) {
+                (Some(sink), Some(bus)) => {
+                    let msg = gst::message::Error::builder(
+                        gst::CoreError::Failed,
+                        "injected sink error (CAMWALL_FAULT)",
+                    )
+                    .src(&sink)
+                    .build();
+                    if bus.post(msg).is_err() {
+                        tracing::warn!("CAMWALL_FAULT: cannot post the error");
+                    }
+                }
+                _ => tracing::warn!("CAMWALL_FAULT: no sink or bus"),
+            }
+            glib::ControlFlow::Break
+        });
     }
 
     /// Call `f` with the engine every `interval` on the engine's own main
