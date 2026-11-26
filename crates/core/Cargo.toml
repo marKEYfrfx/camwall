@@ -10,3 +10,10 @@ name = "camwall_core"
 serde = { version = "1", features = ["derive"] }
 toml = "1"
 thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time"] }
+axum = "0.8"
+socket2 = { version = "0.5", features = ["all"] }
+tracing = "0.1"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "test-util"] }
