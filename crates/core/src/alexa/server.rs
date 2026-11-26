@@ -2,7 +2,7 @@
 //! per device. Protocol details live in the sibling pure modules.
 
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket as StdUdpSocket};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::State;
 use axum::http::{header, HeaderMap, StatusCode};
@@ -21,6 +21,49 @@ const SSDP_ADDR: Ipv4Addr = Ipv4Addr::new(239, 255, 255, 250);
 const SSDP_PORT: u16 = 1900;
 const RETRY_DELAY: Duration = Duration::from_secs(10);
 const XML: &str = "text/xml; charset=\"utf-8\"";
+/// SSDP replies re-detect the host IP at most this often, so a DHCP address
+/// change is picked up without a restart.
+const HOST_IP_REFRESH: Duration = Duration::from_secs(60);
+
+/// Whether the host IP last checked at `checked` should be detected again.
+pub fn host_ip_refresh_due(checked: Instant, now: Instant) -> bool {
+    now.saturating_duration_since(checked) >= HOST_IP_REFRESH
+}
+
+/// The address put in SSDP replies, refreshed by [`HostIp::current`].
+struct HostIp {
+    ip: Ipv4Addr,
+    checked: Instant,
+}
+
+impl HostIp {
+    fn new(ip: Ipv4Addr) -> Self {
+        HostIp {
+            ip,
+            checked: Instant::now(),
+        }
+    }
+
+    /// The host IP, re-detected if the last check is over a minute old. On
+    /// a detection error the previous address is kept.
+    fn current(&mut self, now: Instant) -> Ipv4Addr {
+        if host_ip_refresh_due(self.checked, now) {
+            self.checked = now;
+            match detect_host_ip() {
+                Ok(ip) if ip != self.ip => {
+                    tracing::info!("alexa: host IP changed from {} to {ip}", self.ip);
+                    self.ip = ip;
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(
+                    "alexa: cannot re-detect host IP: {e}; still using {}",
+                    self.ip
+                ),
+            }
+        }
+        self.ip
+    }
+}
 
 /// Local IPv4 address the OS would use to reach the multicast group.
 /// Connecting a UDP socket sends nothing.
@@ -111,18 +154,23 @@ fn ssdp_socket() -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(sock.into())
 }
 
-/// Answers SSDP M-SEARCH for our devices. Returns `Err` on socket setup
-/// failure or a fatal receive error.
+/// Answers SSDP M-SEARCH for our devices, advertising `host` (re-detected
+/// at most once a minute). Returns `Err` on socket setup failure or a fatal
+/// receive error.
 pub async fn serve_ssdp(devices: Vec<Device>, host: Ipv4Addr) -> std::io::Result<()> {
     let sock = ssdp_socket()?;
     tracing::info!("alexa: ssdp listening on {SSDP_ADDR}:{SSDP_PORT}");
+    let mut host = HostIp::new(host);
     let mut buf = [0u8; 2048];
     loop {
         let (n, from) = sock.recv_from(&mut buf).await?;
         let Ok(text) = std::str::from_utf8(&buf[..n]) else {
             continue;
         };
-        let replies = ssdp_replies(text, &devices, host);
+        if search_target(text).is_none() {
+            continue;
+        }
+        let replies = ssdp_replies(text, &devices, host.current(Instant::now()));
         if replies.is_empty() {
             continue;
         }
@@ -212,6 +260,14 @@ mod tests {
         assert_eq!(r.len(), 2);
         assert!(r[0].contains("192.168.1.9:52000"), "{}", r[0]);
         assert!(r[1].contains("192.168.1.9:52001"), "{}", r[1]);
+    }
+
+    #[test]
+    fn host_ip_is_rechecked_once_a_minute() {
+        let t = std::time::Instant::now();
+        assert!(!host_ip_refresh_due(t, t));
+        assert!(!host_ip_refresh_due(t, t + Duration::from_secs(59)));
+        assert!(host_ip_refresh_due(t, t + Duration::from_secs(60)));
     }
 
     #[test]

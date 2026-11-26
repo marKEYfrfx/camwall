@@ -397,6 +397,8 @@ struct Engine {
     /// systemd readiness and watchdog pings, sent from this thread so a
     /// stuck main loop stops them.
     notifier: Notifier,
+    /// Per camera: a `CameraStatus` the channel refused, still to be sent.
+    pending_status: Vec<Option<bool>>,
 }
 
 impl Engine {
@@ -478,6 +480,7 @@ impl Engine {
             debug_counts,
             fatal: None,
             notifier: Notifier::from_env(),
+            pending_status: vec![None; count],
         };
         for i in 0..count {
             let sub = engine.spawn_sub(i, grid_tile(i, count, display), Z_TILE)?;
@@ -909,6 +912,7 @@ impl Engine {
         // From the glib thread: if this loop gets stuck, systemd's watchdog
         // (WatchdogSec) stops hearing from us and restarts the app.
         self.notifier.notify("WATCHDOG=1");
+        self.resend_pending_status();
         self.ensure_playing();
         if !self.output_flowing(now) {
             self.log_debug_counts();
@@ -1001,14 +1005,34 @@ impl Engine {
         }
     }
 
-    fn send_status(&self, camera: CameraId, online: bool) {
+    /// Tell the controller a camera went online or offline. If the channel
+    /// is full, the status is kept and retried every watchdog tick until it
+    /// is delivered (or superseded by a newer one).
+    fn send_status(&mut self, camera: CameraId, online: bool) {
+        self.pending_status[camera] = None;
         match self.status.try_send(Event::CameraStatus { camera, online }) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
-                tracing::warn!(camera, online, "status channel full; CameraStatus dropped")
+                tracing::warn!(camera, online, "status channel full; will resend");
+                self.pending_status[camera] = Some(online);
             }
             Err(TrySendError::Closed(_)) => {
                 tracing::debug!(camera, online, "status channel closed")
+            }
+        }
+    }
+
+    fn resend_pending_status(&mut self) {
+        for camera in 0..self.pending_status.len() {
+            if let Some(online) = self.pending_status[camera] {
+                if self
+                    .status
+                    .try_send(Event::CameraStatus { camera, online })
+                    .is_ok()
+                {
+                    self.pending_status[camera] = None;
+                    tracing::info!(camera, online, "camera status resent");
+                }
             }
         }
     }
@@ -1026,7 +1050,9 @@ impl Engine {
             Stream::Main,
             &cam.main_url,
             cam.main_codec,
-            Some(&cam.name),
+            // No label: only grid tiles need one, and a textoverlay forces
+            // a CPU copy of every full-size frame.
+            None,
         ) {
             Ok(b) => b,
             Err(e) => {

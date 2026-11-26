@@ -1,10 +1,13 @@
 use serde::Deserialize;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::redact::{redact_in_text, redact_url};
 
 const MAX_CAMERAS: usize = 4;
 const RESERVED_NAME: &str = "all";
+/// Upper bound for `fullscreen_timeout_secs` (one day). Larger values could
+/// overflow `Instant` arithmetic in the controller.
+pub const MAX_TIMEOUT_SECS: u64 = 86_400;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -47,8 +50,11 @@ pub struct Config {
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("cannot read config file: {0}")]
-    Io(#[from] std::io::Error),
+    #[error("cannot read config file {}: {source}", path.display())]
+    Io {
+        path: PathBuf,
+        source: std::io::Error,
+    },
     // Not toml's own Display, which prints the offending source line. We show
     // only the message, with any URL password in it masked (type and enum
     // errors echo the bad value). The source snippet is never included.
@@ -71,6 +77,10 @@ pub enum ConfigError {
     BadUrl { camera: String, url: String },
     #[error("fullscreen_timeout_secs must be greater than zero")]
     ZeroTimeout,
+    #[error("fullscreen_timeout_secs is {0}, but at most 86400 (one day) is allowed")]
+    TimeoutTooLarge(u64),
+    #[error("output width and height must be greater than zero")]
+    BadOutputSize,
 }
 
 fn url_ok(url: &str) -> bool {
@@ -116,11 +126,23 @@ pub fn parse(s: &str) -> Result<Config, ConfigError> {
     if config.fullscreen_timeout_secs == 0 {
         return Err(ConfigError::ZeroTimeout);
     }
+    if config.fullscreen_timeout_secs > MAX_TIMEOUT_SECS {
+        return Err(ConfigError::TimeoutTooLarge(config.fullscreen_timeout_secs));
+    }
+    if let Some(o) = &config.output {
+        if o.width == 0 || o.height == 0 {
+            return Err(ConfigError::BadOutputSize);
+        }
+    }
     Ok(config)
 }
 
 pub fn load(path: &Path) -> Result<Config, ConfigError> {
-    parse(&std::fs::read_to_string(path)?)
+    let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    parse(&text)
 }
 
 #[cfg(test)]
@@ -263,11 +285,30 @@ main_codec = "h265"
         assert_eq!(c.cameras[0].name, "Driveway");
     }
     #[test]
-    fn load_missing_file_is_io_error() {
-        assert!(matches!(
-            load(std::path::Path::new("/nonexistent/camwall.toml")),
-            Err(ConfigError::Io(_))
-        ));
+    fn rejects_timeout_over_one_day() {
+        assert!(parse(&format!("fullscreen_timeout_secs = 86400\n{ONE}")).is_ok());
+        let err = parse(&format!("fullscreen_timeout_secs = 86401\n{ONE}")).unwrap_err();
+        assert!(matches!(err, ConfigError::TimeoutTooLarge(86401)), "{err}");
+        assert!(err.to_string().contains("86400"), "{err}");
+    }
+    #[test]
+    fn rejects_zero_output_size() {
+        for (w, h) in [(0, 1080), (1920, 0), (0, 0)] {
+            assert!(matches!(
+                parse(&format!("[output]\nwidth = {w}\nheight = {h}\n{ONE}")),
+                Err(ConfigError::BadOutputSize)
+            ));
+        }
+    }
+    #[test]
+    fn load_missing_file_is_io_error_naming_the_path() {
+        let err = load(std::path::Path::new("/nonexistent/camwall.toml")).unwrap_err();
+        assert!(matches!(err, ConfigError::Io { .. }), "{err}");
+        assert!(
+            err.to_string()
+                .starts_with("cannot read config file /nonexistent/camwall.toml: "),
+            "{err}"
+        );
     }
 
     #[test]

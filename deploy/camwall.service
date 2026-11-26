@@ -21,6 +21,15 @@ RestartSec=5
 # backstop: after 5 s on stop, systemd kills whatever is left.
 TimeoutStopSec=5
 KillMode=mixed
+# Hardening. /dev (so /dev/dri) stays fully usable and /etc/camwall stays
+# readable; the filesystem is otherwise read-only, except the cache
+# directory, where GStreamer and Mesa keep their caches.
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+CacheDirectory=camwall
+Environment=XDG_CACHE_HOME=/var/cache/camwall
 
 [Install]
 WantedBy=multi-user.target
