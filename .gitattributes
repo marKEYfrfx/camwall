@@ -1,0 +1,2 @@
+* text=auto eol=lf
+crates/core/tests/fixtures/* -text

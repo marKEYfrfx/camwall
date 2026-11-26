@@ -1,0 +1,11 @@
+[package]
+name = "camwall"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "camwall"
+path = "src/main.rs"
+
+[dependencies]
+gstreamer = "0.24"
