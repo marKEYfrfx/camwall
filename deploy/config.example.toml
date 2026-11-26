@@ -5,10 +5,11 @@
 # ------
 # fullscreen_timeout_secs  How long a camera stays full screen after Alexa
 #                          selects it, before the wall returns to the 2x2 grid.
-#                          Must be greater than 0. Default: 120.
-# output                   Optional. Screen size in pixels. By default it is
-#                          detected from the connected display. Set it only if
-#                          detection picks the wrong size.
+#                          From 1 to 86400 (one day). Default: 120.
+# output                   Optional. Screen size in pixels (width and height
+#                          greater than 0). By default it is detected from the
+#                          connected display. Set it only if detection picks
+#                          the wrong size.
 # [[camera]]               One block per camera. At least 1, at most 4. They
 #                          appear in the grid in the order listed.
 #   name        Shown in the logs and used for the Alexa device name

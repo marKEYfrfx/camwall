@@ -35,6 +35,7 @@ Software:
    ```
 
 4. Check that `/boot/firmware/config.txt` contains `dtoverlay=vc4-kms-v3d`. Current images already have it. If you add it, reboot.
+5. Give the Pi a fixed address: a DHCP reservation on your router, or a static IP. Alexa stores each device's URL, including the Pi's IP, at discovery. camwall picks up a new address within a minute, but Alexa keeps using the old one until you run discovery again.
 
 The `camwall` system user is created by the deploy script.
 
@@ -99,7 +100,7 @@ Later deploys never overwrite your config. The config file is documented inline.
 journalctl -u camwall -f
 ```
 
-Passwords in camera URLs are masked in the logs. The service restarts itself 5 seconds after a crash and starts on boot.
+Passwords in camera URLs are masked in the logs. The service starts on boot and restarts itself 5 seconds after a crash or a fatal video error. It also uses the systemd watchdog: the video thread pings systemd every second, and if the pings stop for 30 seconds (a frozen wall), systemd restarts the app.
 
 ## Alexa
 
@@ -119,7 +120,7 @@ If you rename a camera in the config, run discovery again.
 
 ## Troubleshooting
 
-**Black screen.** The desktop is probably still running. Check `systemctl get-default`. It must say `multi-user.target`. If it says `graphical.target`, run the `set-default` step from Pi setup and reboot. Also read the logs. If the picture is the wrong size, set the screen size with `output = { width = 1920, height = 1080 }` in the config.
+**Black screen.** The desktop is probably still running. Check `systemctl get-default`. It must say `multi-user.target`. If it says `graphical.target`, run the `set-default` step from Pi setup and reboot. Also read the logs. If the picture is the wrong size, set the screen size with `output = { width = 1920, height = 1080 }` in the config. If the logs show GL or display errors and nothing appears, GStreamer may have picked the wrong DRM card. Add `Environment=GST_GL_GBM_DRM_DEVICE=/dev/dri/card1` to the unit (`sudo systemctl edit camwall`, under `[Service]`), then restart. Try `card0` if `card1` does not help.
 
 **A camera tile says "reconnecting".** camwall retries with backoff. Check that the URL works with `ffplay` from another machine, that the codec in the config matches the camera's stream, that RTSP is enabled on the camera, and that the password is right.
 
@@ -147,3 +148,10 @@ Two examples help on real hardware (run them on the Pi, or build them with `scri
 
 - `video_smoke [config.toml] [--hold <secs>]` - shows the grid and cycles grid and full-screen views 50 times, checking that no pipeline elements leak. Without a config it uses test patterns. With `--hold` it just shows the grid for that long and logs stats each second.
 - `alexa_probe <CameraName>...` - pretends to be the WeMo devices for those names and logs every on/off event it receives. Use it to check Alexa discovery without running the full app.
+
+Two environment variables help when testing the app itself:
+
+- `CAMWALL_FAULT=sink-error` - for testing only. About 5 seconds after the pipeline starts, it posts a GStreamer error as if from the video sink. This drives the real fatal path: the error is logged and the process exits with code 1 without tearing down the pipeline, so systemd can restart it. camwall logs a warning at startup when this is set.
+- `CAMWALL_DEBUG_COUNTS=1` - logs pipeline element and mixer pad counts every 5 seconds.
+
+Under systemd the unit is `Type=notify` with `WatchdogSec=30`. camwall sends `READY=1` once the pipeline starts, then `WATCHDOG=1` every second from the video thread. Outside systemd (`NOTIFY_SOCKET` unset) it sends nothing.

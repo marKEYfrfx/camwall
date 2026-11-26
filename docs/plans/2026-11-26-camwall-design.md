@@ -82,8 +82,9 @@ switch feels immediate.
 
 **Decoder constraints.** The Pi 4 decodes H.264 up to 1080p and H.265 up to 4K
 in hardware.
-- Recommended camera setup: main streams at 1080p (or 1440p) in H.264.
-  At 1600×900, higher resolutions add no visible detail.
+- Recommended camera setup: main streams at 1080p in H.264. A 1440p main
+  stream exceeds the H.264 decoder limit, so it needs H.265. At 1600×900,
+  higher resolutions add no visible detail.
 - At startup the engine checks each stream's codec and resolution against these
   limits. If a main stream is unsupported, it logs a warning and uses the
   sub-stream for full screen instead.
