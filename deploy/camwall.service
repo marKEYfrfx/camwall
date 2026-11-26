@@ -4,6 +4,11 @@ After=network-online.target
 Wants=network-online.target
 
 [Service]
+# The app sends READY=1 once the video pipeline is playing, then WATCHDOG=1
+# every second from the video thread. If that thread gets stuck, systemd
+# kills and restarts the app after 30 s.
+Type=notify
+WatchdogSec=30
 User=camwall
 SupplementaryGroups=video render
 Environment=GST_GL_WINDOW=gbm

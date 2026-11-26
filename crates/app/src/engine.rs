@@ -35,6 +35,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 
 use crate::branch::{parse_bin_name, prepare_placeholder, CameraBranch, Stream};
+use crate::notify::Notifier;
 use crate::probe::probe_main;
 use crate::slot::{SlotState, SubBranch, SubSlot};
 use camwall_core::video::watchdog::{
@@ -380,6 +381,9 @@ struct Engine {
     ticks: u64,
     debug_counts: bool,
     fatal: Option<String>,
+    /// systemd readiness and watchdog pings, sent from this thread so a
+    /// stuck main loop stops them.
+    notifier: Notifier,
 }
 
 impl Engine {
@@ -460,6 +464,7 @@ impl Engine {
             ticks: 0,
             debug_counts,
             fatal: None,
+            notifier: Notifier::from_env(),
         };
         for i in 0..count {
             let sub = engine.spawn_sub(i, grid_tile(i, count, display), Z_TILE)?;
@@ -483,6 +488,10 @@ impl Engine {
         self.start_probes();
         self.update_stats();
         self.arm_fault_hook();
+        if self.notifier.enabled() {
+            tracing::info!("telling systemd we are ready; watchdog pings every tick");
+        }
+        self.notifier.notify("READY=1");
     }
 
     /// Test hook: with `CAMWALL_FAULT=sink-error`, post an error on the bus
@@ -884,6 +893,9 @@ impl Engine {
 
     fn watchdog_tick(&mut self) {
         let now = Instant::now();
+        // From the glib thread: if this loop gets stuck, systemd's watchdog
+        // (WatchdogSec) stops hearing from us and restarts the app.
+        self.notifier.notify("WATCHDOG=1");
         self.ensure_playing();
         if !self.output_flowing(now) {
             self.log_debug_counts();
