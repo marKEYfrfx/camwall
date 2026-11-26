@@ -16,7 +16,8 @@ gstreamer = "0.24"
 glib = "0.21"
 async-channel = "2"
 camwall-core = { path = "../core" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "signal"] }
+libc = "0.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
