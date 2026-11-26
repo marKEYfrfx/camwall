@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use std::path::Path;
 
-use crate::redact::redact_url;
+use crate::redact::{redact_in_text, redact_url};
 
 const MAX_CAMERAS: usize = 4;
 const RESERVED_NAME: &str = "all";
@@ -49,9 +49,10 @@ pub struct Config {
 pub enum ConfigError {
     #[error("cannot read config file: {0}")]
     Io(#[from] std::io::Error),
-    // Only the message: toml's own Display prints the offending source line,
-    // which could contain a camera URL with its password.
-    #[error("config parse error: {}", .0.message())]
+    // Not toml's own Display, which prints the offending source line. We show
+    // only the message, with any URL password in it masked (type and enum
+    // errors echo the bad value). The source snippet is never included.
+    #[error("config parse error: {}", redact_in_text(.0.message()))]
     Parse(#[from] toml::de::Error),
     #[error("config defines no cameras (add at least one [[camera]])")]
     NoCameras,
@@ -191,7 +192,15 @@ main_codec = "h265"
         assert!(matches!(err, ConfigError::Parse(_)));
         assert!(!err.to_string().contains("hunter2"), "{err}");
 
-        let unterminated = ONE.replace("\"rtsp://u:p@10.0.0.2/sub\"", "\"rtsp://u:hunter2@x/sub");
+        let bad_timeout = format!("fullscreen_timeout_secs = \"rtsp://u:hunter2@x\"\n{ONE}");
+        let bad_codec = ONE.replace("\"h265\"", "\"rtsp://u:hunter2@x\"");
+        for src in [bad_timeout, bad_codec] {
+            let err = parse(&src).unwrap_err();
+            assert!(matches!(err, ConfigError::Parse(_)));
+            assert!(!err.to_string().contains("hunter2"), "{err}");
+        }
+
+        let unterminated =ONE.replace("\"rtsp://u:p@10.0.0.2/sub\"", "\"rtsp://u:hunter2@x/sub");
         let err = parse(&unterminated).unwrap_err();
         assert!(matches!(err, ConfigError::Parse(_)));
         assert!(!err.to_string().contains("hunter2"), "{err}");
