@@ -269,4 +269,10 @@ main_codec = "h265"
             Err(ConfigError::Io(_))
         ));
     }
+
+    #[test]
+    fn example_config_parses() {
+        let cfg = parse(include_str!("../../../deploy/config.example.toml")).unwrap();
+        assert_eq!(cfg.cameras.len(), 1);
+    }
 }

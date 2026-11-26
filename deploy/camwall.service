@@ -1,0 +1,21 @@
+[Unit]
+Description=camwall camera wall
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=camwall
+SupplementaryGroups=video render
+Environment=GST_GL_WINDOW=gbm
+Environment=GST_GL_PLATFORM=egl
+Environment=GST_GL_API=gles2
+ExecStart=/usr/local/bin/camwall
+Restart=always
+RestartSec=5
+# GL teardown can hang under KMS. The app exits with _exit, and this is the
+# backstop: after 5 s on stop, systemd kills whatever is left.
+TimeoutStopSec=5
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

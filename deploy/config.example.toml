@@ -1,0 +1,65 @@
+# camwall configuration. Installed to /etc/camwall/config.toml.
+# After editing, run: sudo systemctl restart camwall
+#
+# Fields
+# ------
+# fullscreen_timeout_secs  How long a camera stays full screen after Alexa
+#                          selects it, before the wall returns to the 2x2 grid.
+#                          Must be greater than 0. Default: 120.
+# output                   Optional. Screen size in pixels. By default it is
+#                          detected from the connected display. Set it only if
+#                          detection picks the wrong size.
+# [[camera]]               One block per camera. At least 1, at most 4. They
+#                          appear in the grid in the order listed.
+#   name        Shown in the logs and used for the Alexa device name
+#               "<Name> Camera" (for example "Driveway Camera"). Names must be
+#               unique, ignoring upper/lower case. "All" is reserved.
+#   sub_url     RTSP URL of the low-resolution sub stream, used in the grid.
+#   sub_codec   "h264" or "h265". Required for every camera.
+#   main_url    RTSP URL of the main stream, used when the camera is full screen.
+#   main_codec  "h264" or "h265".
+#
+# Stream advice
+# -------------
+# The recommended setup is a 1080p H.264 main stream, with H.264 sub streams.
+# If a camera can only send H.265 on its main stream, use the
+# h265Preview_01_main path and main_codec = "h265".
+#
+# Reolink RTSP paths:
+#   sub stream:  /h264Preview_01_sub
+#   main stream: /h264Preview_01_main  (or /h265Preview_01_main)
+# Replace CHANGEME with the camera's password and 192.168.1.X with its address.
+# Avoid special characters like @ : / in the password, or percent-encode them.
+
+fullscreen_timeout_secs = 120
+
+# Screen size is detected from the display by default. Uncomment to force it:
+# output = { width = 1600, height = 900 }
+
+[[camera]]
+name = "Driveway"
+sub_url = "rtsp://admin:CHANGEME@192.168.1.X:554/h264Preview_01_sub"
+sub_codec = "h264"
+main_url = "rtsp://admin:CHANGEME@192.168.1.X:554/h264Preview_01_main"
+main_codec = "h264"
+
+# [[camera]]
+# name = "Porch"
+# sub_url = "rtsp://admin:CHANGEME@192.168.1.X:554/h264Preview_01_sub"
+# sub_codec = "h264"
+# main_url = "rtsp://admin:CHANGEME@192.168.1.X:554/h264Preview_01_main"
+# main_codec = "h264"
+
+# [[camera]]
+# name = "Garden"
+# sub_url = "rtsp://admin:CHANGEME@192.168.1.X:554/h264Preview_01_sub"
+# sub_codec = "h264"
+# main_url = "rtsp://admin:CHANGEME@192.168.1.X:554/h264Preview_01_main"
+# main_codec = "h264"
+
+# [[camera]]
+# name = "Garage"
+# sub_url = "rtsp://admin:CHANGEME@192.168.1.X:554/h264Preview_01_sub"
+# sub_codec = "h264"
+# main_url = "rtsp://admin:CHANGEME@192.168.1.X:554/h264Preview_01_main"
+# main_codec = "h264"
