@@ -36,7 +36,10 @@ use tokio::sync::{mpsc, watch};
 
 use crate::branch::{parse_bin_name, prepare_placeholder, CameraBranch, Stream};
 use crate::probe::probe_main;
-use crate::slot::{stall_reason, BufferClock, SlotState, SubBranch, SubSlot, STALL_TIMEOUT};
+use crate::slot::{SlotState, SubBranch, SubSlot};
+use camwall_core::video::watchdog::{
+    backoff_reset_due, BufferClock, OutputCheck, OutputGuard, OUTPUT_STALL_FATAL,
+};
 
 const MAX_TILES: usize = 4;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -355,9 +358,7 @@ struct Engine {
     watchdog: Option<glib::Source>,
     /// Latest buffer out of the mixer (see `output_flowing`).
     output_clock: BufferClock,
-    output_started: Instant,
-    output_stalled: bool,
-    watchdog_resume_at: Option<Instant>,
+    output_guard: OutputGuard,
     ticks: u64,
     debug_counts: bool,
     fatal: Option<String>,
@@ -437,9 +438,7 @@ impl Engine {
             me: Weak::new(),
             watchdog: None,
             output_clock,
-            output_started: epoch,
-            output_stalled: false,
-            watchdog_resume_at: None,
+            output_guard: OutputGuard::default(),
             ticks: 0,
             debug_counts,
             fatal: None,
@@ -454,7 +453,6 @@ impl Engine {
     /// The pipeline is playing: start the watchdog clocks and the probes.
     fn on_started(&mut self) {
         let now = Instant::now();
-        self.output_started = now;
         for slot in &mut self.slots {
             if let SlotState::Live(sub) = &mut slot.state {
                 sub.started = now;
@@ -652,6 +650,8 @@ impl Engine {
         };
         sub.branch.remove();
         slot.attempts = 0;
+        // Failed within 30 s of reconnecting: keep the escalated delay.
+        slot.live_since = None;
         self.stats.sub_failures.fetch_add(1, Ordering::Relaxed);
         let cam = &self.config.cameras[camera];
         tracing::warn!(
@@ -709,7 +709,10 @@ impl Engine {
             p.remove();
         }
         attempt.branch.set_rect(rect, z);
-        slot.backoff.reset();
+        // The backoff resets only after 30 s of continuous health (watchdog
+        // tick), so a camera that keeps failing right after its first frame
+        // does not retry every 2 s forever.
+        slot.live_since = Some(Instant::now());
         slot.state = SlotState::Live(attempt);
         let n = slot.attempts;
         self.stats.reconnects.fetch_add(1, Ordering::Relaxed);
@@ -849,38 +852,59 @@ impl Engine {
         for (camera, generation, reason) in stalled {
             self.on_sub_failure(camera, generation, &format!("watchdog: {reason}"));
         }
+        self.reset_healthy_backoffs(now);
         self.log_debug_counts();
     }
 
-    /// Whether the mixer is producing output, so silent cameras really are
-    /// silent. When the sink stops taking buffers (a stalled display, or the
-    /// pipeline stuck in PAUSED) every branch backs up behind it; failing
-    /// them would be wrong, and removing a branch whose streaming thread is
-    /// blocked downstream deadlocks. So camera stall checks pause while the
-    /// output is stalled and for [`STALL_TIMEOUT`] after it resumes.
+    /// Reset the backoff of every reconnected camera that has now stayed
+    /// live for 30 s (Ruling J).
+    fn reset_healthy_backoffs(&mut self, now: Instant) {
+        for (camera, slot) in self.slots.iter_mut().enumerate() {
+            let Some(since) = slot.live_since else {
+                continue;
+            };
+            if !matches!(slot.state, SlotState::Live(_)) {
+                slot.live_since = None;
+                continue;
+            }
+            if backoff_reset_due(now.saturating_duration_since(since)) {
+                slot.backoff.reset();
+                slot.live_since = None;
+                tracing::debug!(camera, "camera healthy for 30s; backoff reset");
+            }
+        }
+    }
+
+    /// Whether the camera stall checks may run this tick (see
+    /// [`OutputGuard`]): not while the mixer output is stalled, nor for 5 s
+    /// after it resumes. The guard applies only once the output has flowed.
+    /// An output stalled for more than 20 s is fatal, so systemd restarts the
+    /// app.
     fn output_flowing(&mut self, now: Instant) -> bool {
-        let age = now.saturating_duration_since(self.output_started);
-        match stall_reason(age, self.output_clock.since_last(now)) {
-            Some(reason) => {
-                if !self.output_stalled {
-                    tracing::warn!("video output stalled ({reason}); camera watchdog paused");
-                    self.output_stalled = true;
-                }
+        match self
+            .output_guard
+            .check(now, self.output_clock.since_last(now))
+        {
+            OutputCheck::Run => true,
+            OutputCheck::StallStarted(silence) => {
+                tracing::warn!(
+                    "video output stalled (no buffer for {:.1}s); camera watchdog paused",
+                    silence.as_secs_f32()
+                );
                 false
             }
-            None if self.output_stalled => {
+            OutputCheck::Stalled | OutputCheck::Settling => false,
+            OutputCheck::Resumed => {
                 tracing::info!("video output resumed");
-                self.output_stalled = false;
-                self.watchdog_resume_at = Some(now + STALL_TIMEOUT);
                 false
             }
-            None => match self.watchdog_resume_at {
-                Some(at) if now < at => false,
-                _ => {
-                    self.watchdog_resume_at = None;
-                    true
-                }
-            },
+            OutputCheck::Fatal(_) => {
+                self.fatal(format!(
+                    "video output stalled for {}s",
+                    OUTPUT_STALL_FATAL.as_secs()
+                ));
+                false
+            }
         }
     }
 

@@ -4,6 +4,7 @@ pub mod backoff;
 pub mod display;
 pub mod layout;
 pub mod limits;
+pub mod watchdog;
 
 pub use backoff::Backoff;
 pub use display::{detect_display, parse_mode};
