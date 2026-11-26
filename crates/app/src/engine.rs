@@ -7,28 +7,42 @@
 //! `camwall-video` thread that owns the pipeline and runs a `glib::MainLoop`
 //! on its own thread-default `MainContext`. All engine state lives on that
 //! thread in `Rc<RefCell<Engine>>`. Streaming-thread probes and the startup
-//! probe thread talk to it through a second `async_channel`.
+//! probe thread talk to it through a second `async_channel`; they never touch
+//! the pipeline themselves.
+//!
+//! Failures: each camera's sub stream lives in a [`SubSlot`]. A sub that
+//! errors, sends EOS or goes silent (watchdog) is replaced by a
+//! "reconnecting" placeholder and retried with [`Backoff`]; the controller
+//! gets `CameraStatus` events. A main stream failure drops back to the
+//! stretched sub. An error from anything outside a `cam*` bin (mixer, sink,
+//! lost display) is fatal: the main loop quits and the thread returns `Err`.
 
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use camwall_core::config::Config;
 use camwall_core::controller::{CameraId, Event, View};
 use camwall_core::redact::{redact_in_text, redact_url};
-use camwall_core::video::{full, grid_tile, main_stream_supported};
+use camwall_core::video::{full, grid_tile, main_stream_supported, Rect};
+use glib::thread_guard::ThreadGuard;
 use gstreamer as gst;
 use gstreamer::prelude::*;
+use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 
-use crate::branch::{parse_bin_name, CameraBranch, Stream};
+use crate::branch::{parse_bin_name, prepare_placeholder, CameraBranch, Stream};
 use crate::probe::probe_main;
+use crate::slot::{stall_reason, BufferClock, SlotState, SubBranch, SubSlot, STALL_TIMEOUT};
 
 const MAX_TILES: usize = 4;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const WATCHDOG_PERIOD: Duration = Duration::from_secs(1);
+/// With `CAMWALL_DEBUG_COUNTS=1`, log element counts every this many ticks.
+const DEBUG_COUNTS_TICKS: u64 = 5;
 const Z_TILE: u32 = 1;
 const Z_STRETCHED_SUB: u32 = 10;
 const Z_MAIN: u32 = 20;
@@ -48,6 +62,9 @@ pub struct EngineStats {
     views_applied: AtomicU64,
     mains_shown: AtomicU64,
     main_failures: AtomicU64,
+    sub_failures: AtomicU64,
+    reconnect_attempts: AtomicU64,
+    reconnects: AtomicU64,
 }
 
 impl EngineStats {
@@ -66,9 +83,21 @@ impl EngineStats {
     pub fn mains_shown(&self) -> u64 {
         self.mains_shown.load(Ordering::Relaxed)
     }
-    /// Main branches removed because of an error or unsupported caps.
+    /// Main branches removed because of an error, EOS or unsupported caps.
     pub fn main_failures(&self) -> u64 {
         self.main_failures.load(Ordering::Relaxed)
+    }
+    /// Live sub streams that failed and were replaced by a placeholder.
+    pub fn sub_failures(&self) -> u64 {
+        self.sub_failures.load(Ordering::Relaxed)
+    }
+    /// Sub-stream reconnect attempts started.
+    pub fn reconnect_attempts(&self) -> u64 {
+        self.reconnect_attempts.load(Ordering::Relaxed)
+    }
+    /// Reconnect attempts that delivered a first buffer and went live.
+    pub fn reconnects(&self) -> u64 {
+        self.reconnects.load(Ordering::Relaxed)
     }
 }
 
@@ -83,6 +112,17 @@ enum Internal {
         width: u32,
         height: u32,
     },
+    MainEos {
+        generation: u64,
+    },
+    SubFirstBuffer {
+        camera: CameraId,
+        generation: u64,
+    },
+    SubEos {
+        camera: CameraId,
+        generation: u64,
+    },
     Probe {
         camera: CameraId,
         result: Result<(u32, u32), String>,
@@ -90,8 +130,9 @@ enum Internal {
 }
 
 /// Start the engine. Must be called from inside a Tokio runtime. The thread
-/// returns `Err` if the pipeline cannot be built or started, and `Ok` once
-/// the `views` sender is dropped and the pipeline has been stopped.
+/// returns `Err` if the pipeline cannot be built or started or hits a fatal
+/// error (one outside every camera branch), and `Ok` once the `views` sender
+/// is dropped and the pipeline has been stopped.
 pub fn spawn_engine(
     config: Config,
     display: (u32, u32),
@@ -155,9 +196,17 @@ fn run_in_context(
 ) -> Result<(), String> {
     let main_loop = glib::MainLoop::new(Some(ctx), false);
     let (internal_tx, internal_rx) = async_channel::unbounded::<Internal>();
-    let engine = Engine::new(config, display, status, internal_tx, stats)?;
+    let engine = Engine::new(
+        config,
+        display,
+        status,
+        internal_tx,
+        stats,
+        main_loop.clone(),
+    )?;
     let pipeline = engine.pipeline.clone();
     let engine = Rc::new(RefCell::new(engine));
+    engine.borrow_mut().me = Rc::downgrade(&engine);
 
     let bus = pipeline.bus().ok_or("pipeline has no bus")?;
     let weak = Rc::downgrade(&engine);
@@ -173,10 +222,9 @@ fn run_in_context(
         return Err(format!("video pipeline failed to start: {e}"));
     }
     let (width, height) = display;
-    let cameras = engine.borrow().subs.len();
+    let cameras = engine.borrow().slots.len();
     tracing::info!(cameras, width, height, "video grid started");
-    engine.borrow().start_probes();
-    engine.borrow().update_stats();
+    engine.borrow_mut().on_started();
 
     let views_engine = engine.clone();
     let views_loop = main_loop.clone();
@@ -195,8 +243,12 @@ fn run_in_context(
     });
 
     main_loop.run();
-    engine.borrow_mut().shutdown();
-    Ok(())
+    let mut engine = engine.borrow_mut();
+    engine.shutdown();
+    match engine.fatal.take() {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 fn on_bus_message(engine: &Weak<RefCell<Engine>>, msg: &gst::Message) {
@@ -209,13 +261,26 @@ fn on_bus_message(engine: &Weak<RefCell<Engine>>, msg: &gst::Message) {
         gst::MessageView::Error(e) => {
             let details = redact_in_text(&e.debug().map(|d| d.to_string()).unwrap_or_default());
             let text = redact_in_text(&e.error().to_string());
-            tracing::error!(source = %source(), "GStreamer error: {text} ({details})");
-            // Task 9: only main-branch errors are handled; everything else is
-            // logged (Task 10 adds reconnection and fatal errors).
-            if let Some((camera, Stream::Main, bin)) = owning_branch(msg.src()) {
-                if let Some(engine) = engine.upgrade() {
-                    engine.borrow_mut().on_main_error(camera, &bin);
+            let Some(engine) = engine.upgrade() else {
+                return;
+            };
+            let mut engine = engine.borrow_mut();
+            match owning_branch(msg.src()) {
+                Some((camera, stream, bin)) => {
+                    tracing::warn!(source = %source(), "GStreamer error: {text} ({details})");
+                    match stream {
+                        Stream::Main => engine.on_main_error(camera, &bin),
+                        Stream::Sub => engine.on_sub_error(camera, &bin, &text),
+                        Stream::Placeholder => {
+                            tracing::warn!(camera, "ignoring an error from a placeholder")
+                        }
+                    }
+                    engine.ensure_playing();
                 }
+                None => engine.fatal(format!(
+                    "GStreamer error from {}: {text} ({details})",
+                    source()
+                )),
             }
         }
         gst::MessageView::Warning(w) => {
@@ -223,11 +288,22 @@ fn on_bus_message(engine: &Weak<RefCell<Engine>>, msg: &gst::Message) {
             let text = redact_in_text(&w.error().to_string());
             tracing::warn!(source = %source(), "GStreamer warning: {text} ({details})");
         }
+        gst::MessageView::Latency(_) => {
+            // A live branch added later may need more latency than the
+            // mixer was configured with; without this its frames are late.
+            let Some(engine) = engine.upgrade() else {
+                return;
+            };
+            let pipeline = engine.borrow().pipeline.clone();
+            if let Err(e) = pipeline.recalculate_latency() {
+                tracing::debug!("cannot recalculate latency: {e}");
+            }
+        }
         _ => {}
     }
 }
 
-/// The `cam{idx}-{sub|main}` bin that contains `src`, if any.
+/// The `cam{idx}-{sub|main|placeholder}` bin that contains `src`, if any.
 fn owning_branch(src: Option<&gst::Object>) -> Option<(CameraId, Stream, gst::Object)> {
     let mut current = src.cloned();
     while let Some(obj) = current {
@@ -248,6 +324,10 @@ fn count_elements(bin: &gst::Bin) -> usize {
         .sum()
 }
 
+fn is_bin(branch: &CameraBranch, bin: &gst::Object) -> bool {
+    branch.bin().upcast_ref::<gst::Object>() == bin
+}
+
 struct MainBranch {
     camera: CameraId,
     generation: u64,
@@ -260,15 +340,27 @@ struct Engine {
     display: (u32, u32),
     pipeline: gst::Pipeline,
     mixer: gst::Element,
-    subs: Vec<CameraBranch>,
+    slots: Vec<SubSlot>,
     main: Option<MainBranch>,
     support: Vec<MainSupport>,
     view: View,
     generation: u64,
+    epoch: Instant,
     internal: async_channel::Sender<Internal>,
-    #[allow(dead_code)] // Task 10 sends CameraStatus events through it.
     status: mpsc::Sender<Event>,
     stats: Arc<EngineStats>,
+    main_loop: glib::MainLoop,
+    /// Set right after the engine is wrapped in its `Rc`; timers use it.
+    me: Weak<RefCell<Engine>>,
+    watchdog: Option<glib::Source>,
+    /// Latest buffer out of the mixer (see `output_flowing`).
+    output_clock: BufferClock,
+    output_started: Instant,
+    output_stalled: bool,
+    watchdog_resume_at: Option<Instant>,
+    ticks: u64,
+    debug_counts: bool,
+    fatal: Option<String>,
 }
 
 impl Engine {
@@ -280,6 +372,7 @@ impl Engine {
         status: mpsc::Sender<Event>,
         internal: async_channel::Sender<Internal>,
         stats: Arc<EngineStats>,
+        main_loop: glib::MainLoop,
     ) -> Result<Self, String> {
         let err = |what: &str, e: glib::BoolError| format!("{what}: {e}");
         let pipeline = gst::Pipeline::builder().name("camwall").build();
@@ -313,48 +406,121 @@ impl Engine {
         gst::Element::link_many([&mixer, &out_caps, &sink])
             .map_err(|e| err("cannot link mixer to sink", e))?;
 
-        let count = config.cameras.len().min(MAX_TILES);
-        let mut subs = Vec::with_capacity(count);
-        for (i, cam) in config.cameras.iter().take(count).enumerate() {
-            let branch = CameraBranch::build(
-                &pipeline,
-                &mixer,
-                i,
-                Stream::Sub,
-                &cam.sub_url,
-                cam.sub_codec,
-                Some(&cam.name),
-            )
-            .map_err(|e| {
-                format!(
-                    "camera {:?} sub stream {}: {}",
-                    cam.name,
-                    redact_url(&cam.sub_url),
-                    redact_in_text(&e.to_string())
-                )
-            })?;
-            branch.set_rect(grid_tile(i, count, display), Z_TILE);
-            subs.push(branch);
-        }
+        let epoch = Instant::now();
+        let output_clock = BufferClock::new(epoch);
+        let probe_clock = output_clock.clone();
+        mixer
+            .static_pad("src")
+            .ok_or("glvideomixer has no src pad")?
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                probe_clock.mark();
+                gst::PadProbeReturn::Ok
+            });
 
-        Ok(Engine {
+        let count = config.cameras.len().min(MAX_TILES);
+        let debug_counts = std::env::var("CAMWALL_DEBUG_COUNTS").is_ok_and(|v| v == "1");
+        let mut engine = Engine {
             support: vec![MainSupport::Unknown; count],
             config,
             display,
             pipeline,
             mixer,
-            subs,
+            slots: Vec::with_capacity(count),
             main: None,
             view: View::Grid,
             generation: 0,
+            epoch,
             internal,
             status,
             stats,
-        })
+            main_loop,
+            me: Weak::new(),
+            watchdog: None,
+            output_clock,
+            output_started: epoch,
+            output_stalled: false,
+            watchdog_resume_at: None,
+            ticks: 0,
+            debug_counts,
+            fatal: None,
+        };
+        for i in 0..count {
+            let sub = engine.spawn_sub(i, grid_tile(i, count, display), Z_TILE)?;
+            engine.slots.push(SubSlot::live(sub));
+        }
+        Ok(engine)
     }
 
-    fn tile(&self, camera: CameraId) -> camwall_core::video::Rect {
-        grid_tile(camera, self.subs.len(), self.display)
+    /// The pipeline is playing: start the watchdog clocks and the probes.
+    fn on_started(&mut self) {
+        let now = Instant::now();
+        self.output_started = now;
+        for slot in &mut self.slots {
+            if let SlotState::Live(sub) = &mut slot.state {
+                sub.started = now;
+            }
+        }
+        self.watchdog = Some(self.add_timeout(WATCHDOG_PERIOD, |engine| {
+            engine.watchdog_tick();
+            glib::ControlFlow::Continue
+        }));
+        self.start_probes();
+        self.update_stats();
+    }
+
+    /// Call `f` with the engine every `interval` on the engine's own main
+    /// context until it returns `Break`. Cancel with `Source::destroy`
+    /// (safe even after the source has finished).
+    ///
+    /// glib's `timeout_add_local*` and `SourceId::remove` work on the global
+    /// default context, which this thread does not run, so they must not be
+    /// used here.
+    fn add_timeout(
+        &self,
+        interval: Duration,
+        f: impl FnMut(&mut Engine) -> glib::ControlFlow + 'static,
+    ) -> glib::Source {
+        // The source only ever runs (and is destroyed) on this thread, the
+        // one iterating its context, so the guards are never tripped.
+        let weak = ThreadGuard::new(self.me.clone());
+        let mut f = ThreadGuard::new(f);
+        let source =
+            glib::timeout_source_new(interval, None, glib::Priority::DEFAULT, move || match weak
+                .get_ref()
+                .upgrade()
+            {
+                Some(engine) => (f.get_mut())(&mut engine.borrow_mut()),
+                None => glib::ControlFlow::Break,
+            });
+        source.attach(Some(&self.main_loop.context()));
+        source
+    }
+
+    fn tile(&self, camera: CameraId) -> Rect {
+        grid_tile(camera, self.slots.len(), self.display)
+    }
+
+    /// Where camera's slot belongs: stretched full screen while it is the
+    /// full-screen camera and no main layer is showing, else its tile.
+    fn slot_rect(&self, camera: CameraId) -> (Rect, u32) {
+        let main_shown = self
+            .main
+            .as_ref()
+            .is_some_and(|m| m.camera == camera && m.shown);
+        if self.view == View::Fullscreen(camera) && !main_shown {
+            (full(self.display), Z_STRETCHED_SUB)
+        } else {
+            (self.tile(camera), Z_TILE)
+        }
+    }
+
+    fn place_slot(&self, camera: CameraId) {
+        let (rect, z) = self.slot_rect(camera);
+        self.slots[camera].place(rect, z);
+    }
+
+    fn camera_name(&self, camera: CameraId) -> &str {
+        &self.config.cameras[camera].name
     }
 
     fn apply(&mut self, view: View) {
@@ -365,15 +531,15 @@ impl Engine {
         self.stats.views_applied.fetch_add(1, Ordering::Relaxed);
         // A main branch may still be connecting; it goes either way.
         self.remove_main();
-        for (i, sub) in self.subs.iter().enumerate() {
-            sub.set_rect(self.tile(i), Z_TILE);
+        self.view = view;
+        for camera in 0..self.slots.len() {
+            self.place_slot(camera);
         }
         match view {
             View::Grid => {}
-            View::Fullscreen(c) if c < self.subs.len() => {
-                // Instant stretch of the sub stream, sharpened by the main
-                // stream once its first frame arrives.
-                self.subs[c].set_rect(full(self.display), Z_STRETCHED_SUB);
+            View::Fullscreen(c) if c < self.slots.len() => {
+                // Instant stretch of the sub stream (or its placeholder),
+                // sharpened by the main stream once its first frame arrives.
                 if self.support[c] == MainSupport::Unsupported {
                     tracing::debug!(camera = c, "main stream unsupported; keeping stretched sub");
                 } else {
@@ -384,9 +550,366 @@ impl Engine {
                 tracing::warn!(camera = c, "full screen requested for unknown camera");
             }
         }
-        self.view = view;
         self.update_stats();
     }
+
+    // ----- sub streams -------------------------------------------------
+
+    /// Build a Sub branch at `rect`/`zorder` with its watchdog clock, first
+    /// buffer and EOS probes, and start it (a no-op before the pipeline
+    /// plays). Errors are redacted.
+    fn spawn_sub(
+        &mut self,
+        camera: CameraId,
+        rect: Rect,
+        zorder: u32,
+    ) -> Result<SubBranch, String> {
+        self.generation += 1;
+        let generation = self.generation;
+        let cam = &self.config.cameras[camera];
+        let describe = |what: &str, e: glib::BoolError| {
+            format!(
+                "camera {:?} sub stream {}: {what}: {}",
+                cam.name,
+                redact_url(&cam.sub_url),
+                redact_in_text(&e.to_string())
+            )
+        };
+        let branch = CameraBranch::prepare(
+            &self.pipeline,
+            &self.mixer,
+            camera,
+            Stream::Sub,
+            &cam.sub_url,
+            cam.sub_codec,
+            Some(&cam.name),
+        )
+        .map_err(|e| describe("cannot build", e))?;
+        branch.set_rect(rect, zorder);
+        let clock = BufferClock::new(self.epoch);
+        let tx = self.internal.clone();
+        let probe_clock = clock.clone();
+        branch.on_buffer(move || {
+            if probe_clock.mark() {
+                let _ = tx.try_send(Internal::SubFirstBuffer { camera, generation });
+            }
+        });
+        let tx = self.internal.clone();
+        branch.on_eos(move || {
+            let _ = tx.try_send(Internal::SubEos { camera, generation });
+        });
+        if let Err(e) = branch.start() {
+            let msg = describe("cannot start", e);
+            branch.remove();
+            return Err(msg);
+        }
+        Ok(SubBranch {
+            branch,
+            generation,
+            started: Instant::now(),
+            clock,
+        })
+    }
+
+    fn on_sub_error(&mut self, camera: CameraId, bin: &gst::Object, reason: &str) {
+        let Some(slot) = self.slots.get(camera) else {
+            return;
+        };
+        match &slot.state {
+            SlotState::Live(sub) if is_bin(&sub.branch, bin) => self.fail_live(camera, reason),
+            SlotState::Reconnecting { attempt, .. } if is_bin(&attempt.branch, bin) => {
+                self.fail_attempt(camera, reason)
+            }
+            _ => tracing::debug!(
+                camera,
+                "ignoring an error from a sub branch already removed"
+            ),
+        }
+    }
+
+    /// Route a failure of the branch with `generation` (EOS or watchdog).
+    fn on_sub_failure(&mut self, camera: CameraId, generation: u64, reason: &str) {
+        let Some(slot) = self.slots.get(camera) else {
+            return;
+        };
+        match &slot.state {
+            SlotState::Live(sub) if sub.generation == generation => self.fail_live(camera, reason),
+            SlotState::Reconnecting { attempt, .. } if attempt.generation == generation => {
+                self.fail_attempt(camera, reason)
+            }
+            _ => {}
+        }
+    }
+
+    /// Live -> Placeholder: remove the sub, show the placeholder where it
+    /// was, tell the controller (once per outage) and schedule a retry.
+    fn fail_live(&mut self, camera: CameraId, reason: &str) {
+        let slot = &mut self.slots[camera];
+        let state = std::mem::replace(&mut slot.state, SlotState::Placeholder(None));
+        let SlotState::Live(sub) = state else {
+            slot.state = state;
+            return;
+        };
+        sub.branch.remove();
+        slot.attempts = 0;
+        self.stats.sub_failures.fetch_add(1, Ordering::Relaxed);
+        let cam = &self.config.cameras[camera];
+        tracing::warn!(
+            camera = %cam.name,
+            url = %redact_url(&cam.sub_url),
+            "sub stream failed ({}); showing the reconnecting tile",
+            redact_in_text(reason)
+        );
+        let placeholder = self.new_placeholder(camera);
+        self.slots[camera].state = SlotState::Placeholder(placeholder);
+        self.send_status(camera, false);
+        self.schedule_retry(camera);
+        self.update_stats();
+    }
+
+    /// Reconnecting -> Placeholder: drop the attempt and schedule the next.
+    fn fail_attempt(&mut self, camera: CameraId, reason: &str) {
+        let slot = &mut self.slots[camera];
+        let state = std::mem::replace(&mut slot.state, SlotState::Placeholder(None));
+        let SlotState::Reconnecting {
+            placeholder,
+            attempt,
+        } = state
+        else {
+            slot.state = state;
+            return;
+        };
+        attempt.branch.remove();
+        slot.state = SlotState::Placeholder(placeholder);
+        let n = slot.attempts;
+        tracing::info!(
+            camera = %self.camera_name(camera),
+            attempt = n,
+            "reconnect attempt failed ({})",
+            redact_in_text(reason)
+        );
+        self.schedule_retry(camera);
+        self.update_stats();
+    }
+
+    /// Reconnecting -> Live on the attempt's first buffer.
+    fn promote_attempt(&mut self, camera: CameraId) {
+        let (rect, z) = self.slot_rect(camera);
+        let slot = &mut self.slots[camera];
+        let state = std::mem::replace(&mut slot.state, SlotState::Placeholder(None));
+        let SlotState::Reconnecting {
+            placeholder,
+            attempt,
+        } = state
+        else {
+            slot.state = state;
+            return;
+        };
+        if let Some(p) = placeholder {
+            p.remove();
+        }
+        attempt.branch.set_rect(rect, z);
+        slot.backoff.reset();
+        slot.state = SlotState::Live(attempt);
+        let n = slot.attempts;
+        self.stats.reconnects.fetch_add(1, Ordering::Relaxed);
+        tracing::info!(camera = %self.camera_name(camera), attempt = n, "sub stream reconnected");
+        self.send_status(camera, true);
+        self.update_stats();
+    }
+
+    fn new_placeholder(&self, camera: CameraId) -> Option<CameraBranch> {
+        let (rect, z) = self.slot_rect(camera);
+        let name = self.camera_name(camera);
+        let placeholder = match prepare_placeholder(&self.pipeline, &self.mixer, camera, name) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!(camera = %name, "cannot build the reconnecting tile: {e}");
+                return None;
+            }
+        };
+        placeholder.set_rect(rect, z);
+        if let Err(e) = placeholder.start() {
+            tracing::warn!(camera = %name, "cannot start the reconnecting tile: {e}");
+            placeholder.remove();
+            return None;
+        }
+        Some(placeholder)
+    }
+
+    /// Arm the slot's retry timer with its next backoff delay, replacing any
+    /// pending one.
+    fn schedule_retry(&mut self, camera: CameraId) {
+        let slot = &mut self.slots[camera];
+        slot.cancel_timer();
+        let delay = slot.backoff.next_delay();
+        slot.timer_token += 1;
+        let token = slot.timer_token;
+        let timer = self.add_timeout(delay, move |engine| {
+            engine.on_retry_timer(camera, token);
+            glib::ControlFlow::Break
+        });
+        self.slots[camera].timer = Some(timer);
+        tracing::info!(
+            camera = %self.camera_name(camera),
+            "retrying the sub stream in {}s",
+            delay.as_secs()
+        );
+    }
+
+    fn on_retry_timer(&mut self, camera: CameraId, token: u64) {
+        let slot = &mut self.slots[camera];
+        if slot.timer_token != token {
+            return;
+        }
+        // This source is finishing (the callback returns Break); just drop it.
+        slot.timer = None;
+        if !matches!(slot.state, SlotState::Placeholder(_)) {
+            return;
+        }
+        slot.attempts += 1;
+        let n = slot.attempts;
+        let (rect, z) = self.slot_rect(camera);
+        self.stats
+            .reconnect_attempts
+            .fetch_add(1, Ordering::Relaxed);
+        let cam = &self.config.cameras[camera];
+        tracing::info!(
+            camera = %cam.name,
+            url = %redact_url(&cam.sub_url),
+            attempt = n,
+            "reconnecting the sub stream"
+        );
+        match self.spawn_sub(camera, rect, z + 1) {
+            Ok(attempt) => {
+                let slot = &mut self.slots[camera];
+                let state = std::mem::replace(&mut slot.state, SlotState::Placeholder(None));
+                let SlotState::Placeholder(placeholder) = state else {
+                    unreachable!("checked above");
+                };
+                slot.state = SlotState::Reconnecting {
+                    placeholder,
+                    attempt,
+                };
+            }
+            Err(e) => {
+                tracing::warn!("reconnect attempt failed to start: {e}");
+                self.schedule_retry(camera);
+            }
+        }
+        self.update_stats();
+    }
+
+    /// An error posted by a camera bin while the pipeline is changing state
+    /// (typically a camera refusing the connection during startup) marks
+    /// that state change as failed: the pipeline stays in PAUSED, the sink
+    /// blocks the mixer after preroll and every camera stalls. Once the
+    /// failing bin is gone, resume PLAYING. (An error while already PLAYING
+    /// also leaves a failed result behind; re-setting PLAYING clears it.)
+    fn ensure_playing(&mut self) {
+        let (result, current, pending) = self.pipeline.state(gst::ClockTime::ZERO);
+        if result.is_ok() {
+            return;
+        }
+        if current == gst::State::Playing && pending == gst::State::VoidPending {
+            tracing::debug!("clearing a failed state-change result while playing");
+        } else {
+            tracing::warn!(
+                ?current,
+                ?pending,
+                "a camera error interrupted a pipeline state change; resuming PLAYING"
+            );
+        }
+        if let Err(e) = self.pipeline.set_state(gst::State::Playing) {
+            self.fatal(format!("cannot resume the video pipeline: {e}"));
+        }
+    }
+
+    fn watchdog_tick(&mut self) {
+        let now = Instant::now();
+        self.ensure_playing();
+        if !self.output_flowing(now) {
+            self.log_debug_counts();
+            return;
+        }
+        let stalled: Vec<_> = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(camera, slot)| {
+                let sub = match &slot.state {
+                    SlotState::Live(sub) => sub,
+                    SlotState::Reconnecting { attempt, .. } => attempt,
+                    SlotState::Placeholder(_) => return None,
+                };
+                sub.stalled(now)
+                    .map(|reason| (camera, sub.generation, reason))
+            })
+            .collect();
+        for (camera, generation, reason) in stalled {
+            self.on_sub_failure(camera, generation, &format!("watchdog: {reason}"));
+        }
+        self.log_debug_counts();
+    }
+
+    /// Whether the mixer is producing output, so silent cameras really are
+    /// silent. When the sink stops taking buffers (a stalled display, or the
+    /// pipeline stuck in PAUSED) every branch backs up behind it; failing
+    /// them would be wrong, and removing a branch whose streaming thread is
+    /// blocked downstream deadlocks. So camera stall checks pause while the
+    /// output is stalled and for [`STALL_TIMEOUT`] after it resumes.
+    fn output_flowing(&mut self, now: Instant) -> bool {
+        let age = now.saturating_duration_since(self.output_started);
+        match stall_reason(age, self.output_clock.since_last(now)) {
+            Some(reason) => {
+                if !self.output_stalled {
+                    tracing::warn!("video output stalled ({reason}); camera watchdog paused");
+                    self.output_stalled = true;
+                }
+                false
+            }
+            None if self.output_stalled => {
+                tracing::info!("video output resumed");
+                self.output_stalled = false;
+                self.watchdog_resume_at = Some(now + STALL_TIMEOUT);
+                false
+            }
+            None => match self.watchdog_resume_at {
+                Some(at) if now < at => false,
+                _ => {
+                    self.watchdog_resume_at = None;
+                    true
+                }
+            },
+        }
+    }
+
+    fn log_debug_counts(&mut self) {
+        self.ticks += 1;
+        if self.debug_counts && self.ticks.is_multiple_of(DEBUG_COUNTS_TICKS) {
+            let slots: Vec<_> = self.slots.iter().map(|s| s.state.name()).collect();
+            tracing::info!(
+                elements = count_elements(self.pipeline.upcast_ref()),
+                mixer_pads = self.mixer.sink_pads().len(),
+                slots = ?slots,
+                "debug counts"
+            );
+        }
+    }
+
+    fn send_status(&self, camera: CameraId, online: bool) {
+        match self.status.try_send(Event::CameraStatus { camera, online }) {
+            Ok(()) => {}
+            Err(TrySendError::Full(_)) => {
+                tracing::warn!(camera, online, "status channel full; CameraStatus dropped")
+            }
+            Err(TrySendError::Closed(_)) => {
+                tracing::debug!(camera, online, "status channel closed")
+            }
+        }
+    }
+
+    // ----- main stream -------------------------------------------------
 
     fn start_main(&mut self, camera: CameraId) {
         let cam = &self.config.cameras[camera];
@@ -427,6 +950,10 @@ impl Engine {
                 height,
             });
         });
+        let tx = self.internal.clone();
+        branch.on_eos(move || {
+            let _ = tx.try_send(Internal::MainEos { generation });
+        });
         if let Err(e) = branch.start() {
             tracing::warn!(
                 camera = %cam.name,
@@ -451,24 +978,19 @@ impl Engine {
         }
     }
 
-    /// Drop a failed main branch and put its camera's sub back to the
+    /// Drop a failed main branch and put its camera's slot back to the
     /// stretched full-screen layer if that camera is still full screen.
     fn fail_main(&mut self) {
         let Some(main) = self.main.take() else { return };
         let camera = main.camera;
         main.branch.remove();
         self.stats.main_failures.fetch_add(1, Ordering::Relaxed);
-        if self.view == View::Fullscreen(camera) {
-            self.subs[camera].set_rect(full(self.display), Z_STRETCHED_SUB);
-        }
+        self.place_slot(camera);
         self.update_stats();
     }
 
     fn on_main_error(&mut self, camera: CameraId, bin: &gst::Object) {
-        let current = self
-            .main
-            .as_ref()
-            .is_some_and(|m| m.branch.bin().upcast_ref::<gst::Object>() == bin);
+        let current = self.main.as_ref().is_some_and(|m| is_bin(&m.branch, bin));
         if !current {
             tracing::debug!(camera, "ignoring error from a main branch already removed");
             return;
@@ -493,7 +1015,7 @@ impl Engine {
                 main.branch.set_visible(true);
                 main.shown = true;
                 let camera = main.camera;
-                self.subs[camera].set_rect(self.tile(camera), Z_TILE);
+                self.place_slot(camera);
                 self.stats.mains_shown.fetch_add(1, Ordering::Relaxed);
                 tracing::debug!(camera, "main stream visible");
             }
@@ -525,7 +1047,39 @@ impl Engine {
                     self.fail_main();
                 }
             }
+            Internal::MainEos { generation } => {
+                let Some(main) = self.main.as_ref() else {
+                    return;
+                };
+                if main.generation != generation {
+                    return;
+                }
+                let cam = &self.config.cameras[main.camera];
+                tracing::warn!(
+                    camera = %cam.name,
+                    url = %redact_url(&cam.main_url),
+                    "main stream ended; keeping the stretched sub stream"
+                );
+                self.fail_main();
+            }
+            Internal::SubFirstBuffer { camera, generation } => {
+                let is_attempt = self.slots.get(camera).is_some_and(|s| {
+                    matches!(&s.state, SlotState::Reconnecting { attempt, .. }
+                        if attempt.generation == generation)
+                });
+                if is_attempt {
+                    self.promote_attempt(camera);
+                }
+            }
+            Internal::SubEos { camera, generation } => {
+                self.on_sub_failure(camera, generation, "end of stream");
+            }
             Internal::Probe { camera, result } => {
+                // Only fills in an Unknown: a runtime caps check is better
+                // evidence than the startup probe.
+                if self.support[camera] != MainSupport::Unknown {
+                    return;
+                }
                 let cam = &self.config.cameras[camera];
                 match result {
                     Ok((w, h)) if main_stream_supported(cam.main_codec, w, h) => {
@@ -558,7 +1112,7 @@ impl Engine {
             .config
             .cameras
             .iter()
-            .take(self.subs.len())
+            .take(self.slots.len())
             .enumerate()
             .map(|(i, c)| (i, c.main_url.clone(), c.main_codec))
             .collect();
@@ -578,6 +1132,17 @@ impl Engine {
         }
     }
 
+    /// Log a fatal pipeline error and stop the main loop; the engine thread
+    /// then returns it as `Err`.
+    fn fatal(&mut self, error: String) {
+        let error = redact_in_text(&error);
+        tracing::error!("fatal video pipeline error: {error}");
+        if self.fatal.is_none() {
+            self.fatal = Some(error);
+        }
+        self.main_loop.quit();
+    }
+
     fn update_stats(&self) {
         self.stats.element_count.store(
             count_elements(self.pipeline.upcast_ref()),
@@ -589,6 +1154,12 @@ impl Engine {
     }
 
     fn shutdown(&mut self) {
+        if let Some(source) = self.watchdog.take() {
+            source.destroy();
+        }
+        for slot in &mut self.slots {
+            slot.cancel_timer();
+        }
         self.remove_main();
         if let Err(e) = self.pipeline.set_state(gst::State::Null) {
             tracing::warn!("cannot stop the video pipeline: {e}");

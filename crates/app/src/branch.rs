@@ -4,6 +4,10 @@
 //! (`start`). `build` does both for callers that need no probes. `remove`
 //! is the only way a branch leaves the pipeline: it stops the bin, unlinks
 //! it, releases the mixer pad and removes the bin, so nothing leaks.
+//!
+//! A placeholder (`build_placeholder`) is a `CameraBranch` too: a black live
+//! test source with a "reconnecting" caption, shown while a camera's sub
+//! stream is down.
 
 use camwall_core::config::Codec;
 use camwall_core::controller::CameraId;
@@ -17,6 +21,8 @@ use gstreamer::prelude::*;
 pub enum Stream {
     Sub,
     Main,
+    /// The "reconnecting" tile built by [`build_placeholder`].
+    Placeholder,
 }
 
 impl Stream {
@@ -24,11 +30,13 @@ impl Stream {
         match self {
             Stream::Sub => "sub",
             Stream::Main => "main",
+            Stream::Placeholder => "placeholder",
         }
     }
 }
 
-/// Bin name for a camera stream: `cam{idx}-sub` or `cam{idx}-main`.
+/// Bin name for a camera branch: `cam{idx}-sub`, `cam{idx}-main` or
+/// `cam{idx}-placeholder`.
 pub fn bin_name(camera: CameraId, stream: Stream) -> String {
     format!("cam{camera}-{}", stream.suffix())
 }
@@ -40,6 +48,7 @@ pub fn parse_bin_name(name: &str) -> Option<(CameraId, Stream)> {
     let stream = match suffix {
         "sub" => Stream::Sub,
         "main" => Stream::Main,
+        "placeholder" => Stream::Placeholder,
         _ => return None,
     };
     if idx.is_empty() || !idx.bytes().all(|b| b.is_ascii_digit()) {
@@ -125,6 +134,74 @@ fn make(factory: &str, name: &str) -> Result<gst::Element, glib::BoolError> {
     gst::ElementFactory::make(factory).name(name).build()
 }
 
+/// `is-live` `videotestsrc` with `pattern`, capped to 640×360 at 15 fps.
+fn live_testsrc(pattern: &str) -> Result<[gst::Element; 2], glib::BoolError> {
+    let src = make("videotestsrc", "src")?;
+    src.set_property("is-live", true);
+    set_by_str(&src, "pattern", pattern)
+        .map_err(|_| glib::bool_error!("unknown testsrc pattern {pattern:?}"))?;
+    let caps = gst::Caps::builder("video/x-raw")
+        .field("width", 640i32)
+        .field("height", 360i32)
+        .field("framerate", gst::Fraction::new(15, 1))
+        .build();
+    let filter = gst::ElementFactory::make("capsfilter")
+        .name("caps")
+        .property("caps", &caps)
+        .build()?;
+    Ok([src, filter])
+}
+
+/// Build and start a "`<label>` — reconnecting…" tile for `camera`, linked
+/// to a new mixer pad. See [`prepare_placeholder`].
+pub fn build_placeholder(
+    pipeline: &gst::Pipeline,
+    mixer: &gst::Element,
+    camera: CameraId,
+    label: &str,
+) -> Result<CameraBranch, glib::BoolError> {
+    let branch = prepare_placeholder(pipeline, mixer, camera, label)?;
+    if let Err(e) = branch.start() {
+        branch.remove();
+        return Err(e);
+    }
+    Ok(branch)
+}
+
+/// [`build_placeholder`] without starting it, so the caller can place it
+/// before its first frame. The bin is named `cam{idx}-placeholder`. If
+/// `start` fails, call `remove`.
+pub fn prepare_placeholder(
+    pipeline: &gst::Pipeline,
+    mixer: &gst::Element,
+    camera: CameraId,
+    label: &str,
+) -> Result<CameraBranch, glib::BoolError> {
+    let bin = gst::Bin::builder()
+        .name(bin_name(camera, Stream::Placeholder))
+        .build();
+    let mut chain: Vec<gst::Element> = live_testsrc("black")?.into();
+    let overlay = gst::ElementFactory::make("textoverlay")
+        .name("label")
+        .property("text", format!("{label} — reconnecting…"))
+        .property("font-desc", "Sans 20")
+        .build()?;
+    set_by_str(&overlay, "valignment", "center")?;
+    set_by_str(&overlay, "halignment", "center")?;
+    chain.push(overlay);
+    chain.push(make("glupload", "upload")?);
+    chain.push(make("glcolorconvert", "convert")?);
+    CameraBranch::assemble(
+        pipeline,
+        mixer,
+        camera,
+        Stream::Placeholder,
+        bin,
+        chain,
+        None,
+    )
+}
+
 pub struct CameraBranch {
     camera: CameraId,
     stream: Stream,
@@ -164,25 +241,17 @@ impl CameraBranch {
         codec: Codec,
         label: Option<&str>,
     ) -> Result<Self, glib::BoolError> {
+        if stream == Stream::Placeholder {
+            return Err(glib::bool_error!(
+                "placeholders are built by build_placeholder"
+            ));
+        }
         let bin = gst::Bin::builder().name(bin_name(camera, stream)).build();
         let mut chain: Vec<gst::Element> = Vec::new();
         let mut parser_src = None;
 
         if let Some(pattern) = url.strip_prefix("testsrc://") {
-            let src = make("videotestsrc", "src")?;
-            src.set_property("is-live", true);
-            set_by_str(&src, "pattern", pattern)
-                .map_err(|_| glib::bool_error!("unknown testsrc pattern {pattern:?}"))?;
-            let caps = gst::Caps::builder("video/x-raw")
-                .field("width", 640i32)
-                .field("height", 360i32)
-                .field("framerate", gst::Fraction::new(15, 1))
-                .build();
-            let filter = gst::ElementFactory::make("capsfilter")
-                .name("caps")
-                .property("caps", &caps)
-                .build()?;
-            chain.extend([src, filter]);
+            chain.extend(live_testsrc(pattern)?);
         } else if url.starts_with("rtsp://") {
             let (depay_f, parse_f, dec_f) = codec_elements(codec);
             let depay = make(depay_f, "depay")?;
@@ -214,7 +283,22 @@ impl CameraBranch {
         }
         chain.push(make("glupload", "upload")?);
         chain.push(make("glcolorconvert", "convert")?);
+        Self::assemble(pipeline, mixer, camera, stream, bin, chain, parser_src)
+    }
 
+    /// Add `chain` to `bin` (keeping anything already in it, such as an
+    /// `rtspsrc`), link it, ghost its last src pad, add the bin to the
+    /// pipeline and link it to a new mixer pad. On error nothing is left in
+    /// the pipeline.
+    fn assemble(
+        pipeline: &gst::Pipeline,
+        mixer: &gst::Element,
+        camera: CameraId,
+        stream: Stream,
+        bin: gst::Bin,
+        chain: Vec<gst::Element>,
+        parser_src: Option<gst::Pad>,
+    ) -> Result<Self, glib::BoolError> {
         bin.add_many(&chain)?;
         gst::Element::link_many(&chain)?;
         let last_src = chain
@@ -298,6 +382,31 @@ impl CameraBranch {
             });
     }
 
+    /// Call `f` from a streaming thread for every buffer that leaves the
+    /// branch. Install before `start` so the first one cannot be missed.
+    pub fn on_buffer(&self, f: impl Fn() + Send + Sync + 'static) {
+        self.ghost
+            .add_probe(gst::PadProbeType::BUFFER, move |_, _| {
+                f();
+                gst::PadProbeReturn::Ok
+            });
+    }
+
+    /// Call `f` from a streaming thread when an EOS event leaves the branch.
+    /// The EOS is dropped so the mixer pad never goes EOS. A bin-internal
+    /// EOS does not reach the bus while other mixer pads are live, so this
+    /// is how the engine learns about it.
+    pub fn on_eos(&self, f: impl Fn() + Send + Sync + 'static) {
+        self.ghost
+            .add_probe(gst::PadProbeType::EVENT_DOWNSTREAM, move |_, info| {
+                if let Some(gst::EventView::Eos(_)) = info.event().map(|e| e.view()) {
+                    f();
+                    return gst::PadProbeReturn::Drop;
+                }
+                gst::PadProbeReturn::Ok
+            });
+    }
+
     /// Call `f(width, height)` once, from a streaming thread, when the parser
     /// announces the stream size. Returns false (and does nothing) for
     /// `testsrc://` branches, which have no parser.
@@ -336,6 +445,11 @@ mod tests {
         assert_eq!(bin_name(2, Stream::Main), "cam2-main");
         assert_eq!(parse_bin_name("cam2-main"), Some((2, Stream::Main)));
         assert_eq!(parse_bin_name("cam0-sub"), Some((0, Stream::Sub)));
+        assert_eq!(bin_name(3, Stream::Placeholder), "cam3-placeholder");
+        assert_eq!(
+            parse_bin_name("cam3-placeholder"),
+            Some((3, Stream::Placeholder))
+        );
         assert_eq!(parse_bin_name("cam-sub"), None);
         assert_eq!(parse_bin_name("camx-sub"), None);
         assert_eq!(parse_bin_name("cam1-other"), None);
