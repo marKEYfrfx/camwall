@@ -8,7 +8,9 @@ pub fn redact_url(url: &str) -> String {
         return "<unparseable url>".to_string();
     };
     let auth_start = scheme_end + 3;
-    let auth_len = url[auth_start..].find('/').unwrap_or(url.len() - auth_start);
+    let auth_len = url[auth_start..]
+        .find('/')
+        .unwrap_or(url.len() - auth_start);
     let auth_end = auth_start + auth_len;
 
     format!(
@@ -59,7 +61,10 @@ mod tests {
 
     #[test]
     fn hides_password() {
-        assert_eq!(redact_url("rtsp://admin:hunter2@10.0.0.2:554/x"), "rtsp://admin:***@10.0.0.2:554/x");
+        assert_eq!(
+            redact_url("rtsp://admin:hunter2@10.0.0.2:554/x"),
+            "rtsp://admin:***@10.0.0.2:554/x"
+        );
     }
     #[test]
     fn no_userinfo_unchanged() {

@@ -64,7 +64,10 @@ pub enum ConfigError {
     DuplicateName(String),
     #[error("camera name \"{0}\" is reserved")]
     ReservedName(String),
-    #[error("camera \"{camera}\" has an invalid url {} (must start with rtsp:// or testsrc://)", redact_url(url))]
+    #[error(
+        "camera \"{camera}\" has an invalid url {} (must start with rtsp:// or testsrc://)",
+        redact_url(url)
+    )]
     BadUrl { camera: String, url: String },
     #[error("fullscreen_timeout_secs must be greater than zero")]
     ZeroTimeout,
@@ -155,7 +158,13 @@ main_codec = "h265"
     #[test]
     fn parses_output_size() {
         let c = parse(&format!("[output]\nwidth = 1920\nheight = 1080\n{ONE}")).unwrap();
-        assert_eq!(c.output, Some(OutputSize { width: 1920, height: 1080 }));
+        assert_eq!(
+            c.output,
+            Some(OutputSize {
+                width: 1920,
+                height: 1080
+            })
+        );
     }
     #[test]
     fn rejects_no_cameras() {
@@ -163,31 +172,51 @@ main_codec = "h265"
     }
     #[test]
     fn rejects_five_cameras() {
-        assert!(matches!(parse(&named(&["a", "b", "c", "d", "e"])), Err(ConfigError::TooManyCameras(5))));
+        assert!(matches!(
+            parse(&named(&["a", "b", "c", "d", "e"])),
+            Err(ConfigError::TooManyCameras(5))
+        ));
     }
     #[test]
     fn rejects_duplicate_names_case_insensitively() {
-        assert!(matches!(parse(&two_named("Driveway", "driveway")), Err(ConfigError::DuplicateName(n)) if n == "driveway"));
+        assert!(
+            matches!(parse(&two_named("Driveway", "driveway")), Err(ConfigError::DuplicateName(n)) if n == "driveway")
+        );
     }
     #[test]
     fn rejects_name_all() {
-        assert!(matches!(parse(&two_named("Porch", "all")), Err(ConfigError::ReservedName(_))));
+        assert!(matches!(
+            parse(&two_named("Porch", "all")),
+            Err(ConfigError::ReservedName(_))
+        ));
     }
     #[test]
     fn rejects_blank_name() {
-        assert!(matches!(parse(&two_named("Porch", "  ")), Err(ConfigError::EmptyName)));
+        assert!(matches!(
+            parse(&two_named("Porch", "  ")),
+            Err(ConfigError::EmptyName)
+        ));
     }
     #[test]
     fn rejects_unknown_codec() {
-        assert!(matches!(parse(&ONE.replace("h265", "vp9")), Err(ConfigError::Parse(_))));
+        assert!(matches!(
+            parse(&ONE.replace("h265", "vp9")),
+            Err(ConfigError::Parse(_))
+        ));
     }
     #[test]
     fn rejects_unknown_field() {
-        assert!(matches!(parse(&ONE.replace("sub_url", "sub_ulr")), Err(ConfigError::Parse(_))));
+        assert!(matches!(
+            parse(&ONE.replace("sub_url", "sub_ulr")),
+            Err(ConfigError::Parse(_))
+        ));
     }
     #[test]
     fn parse_error_message_hides_password() {
-        let unknown = ONE.replace("main_url", "main_ulr").replace("rtsp://u:p@10.0.0.2/main", "rtsp://admin:hunter2@10.0.0.2/main");
+        let unknown = ONE.replace("main_url", "main_ulr").replace(
+            "rtsp://u:p@10.0.0.2/main",
+            "rtsp://admin:hunter2@10.0.0.2/main",
+        );
         let err = parse(&unknown).unwrap_err();
         assert!(matches!(err, ConfigError::Parse(_)));
         assert!(!err.to_string().contains("hunter2"), "{err}");
@@ -200,7 +229,7 @@ main_codec = "h265"
             assert!(!err.to_string().contains("hunter2"), "{err}");
         }
 
-        let unterminated =ONE.replace("\"rtsp://u:p@10.0.0.2/sub\"", "\"rtsp://u:hunter2@x/sub");
+        let unterminated = ONE.replace("\"rtsp://u:p@10.0.0.2/sub\"", "\"rtsp://u:hunter2@x/sub");
         let err = parse(&unterminated).unwrap_err();
         assert!(matches!(err, ConfigError::Parse(_)));
         assert!(!err.to_string().contains("hunter2"), "{err}");
@@ -218,7 +247,10 @@ main_codec = "h265"
     }
     #[test]
     fn rejects_zero_timeout() {
-        assert!(matches!(parse(&format!("fullscreen_timeout_secs = 0\n{ONE}")), Err(ConfigError::ZeroTimeout)));
+        assert!(matches!(
+            parse(&format!("fullscreen_timeout_secs = 0\n{ONE}")),
+            Err(ConfigError::ZeroTimeout)
+        ));
     }
     #[test]
     fn bad_url_message_hides_password() {
@@ -232,6 +264,9 @@ main_codec = "h265"
     }
     #[test]
     fn load_missing_file_is_io_error() {
-        assert!(matches!(load(std::path::Path::new("/nonexistent/camwall.toml")), Err(ConfigError::Io(_))));
+        assert!(matches!(
+            load(std::path::Path::new("/nonexistent/camwall.toml")),
+            Err(ConfigError::Io(_))
+        ));
     }
 }
