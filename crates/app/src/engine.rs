@@ -13,8 +13,8 @@
 //! Failures: each camera's sub stream lives in a [`SubSlot`]. A sub that
 //! errors, sends EOS or goes silent (watchdog) is replaced by a
 //! "reconnecting" placeholder and retried with [`Backoff`]; the controller
-//! gets `CameraStatus` events. A main stream failure drops back to the
-//! stretched sub. An error from anything outside a `cam*` bin (mixer, sink,
+//! gets `CameraStatus` events. A main stream failure (error, EOS, or the
+//! same watchdog rules) drops back to the stretched sub. An error from anything outside a `cam*` bin (mixer, sink,
 //! lost display) is fatal: the main loop quits and the thread returns `Err`.
 
 use std::cell::RefCell;
@@ -39,7 +39,7 @@ use crate::notify::Notifier;
 use crate::probe::probe_main;
 use crate::slot::{SlotState, SubBranch, SubSlot};
 use camwall_core::video::watchdog::{
-    backoff_reset_due, BufferClock, OutputCheck, OutputGuard, OUTPUT_STALL_FATAL,
+    backoff_reset_due, stall_reason, BufferClock, OutputCheck, OutputGuard, OUTPUT_STALL_FATAL,
 };
 
 /// Name of the thread that owns the pipeline and runs its main loop.
@@ -355,6 +355,19 @@ struct MainBranch {
     generation: u64,
     branch: CameraBranch,
     shown: bool,
+    started: Instant,
+    /// Latest buffer out of the branch, for the stall watchdog.
+    clock: BufferClock,
+}
+
+impl MainBranch {
+    /// Same rules as a sub stream: see [`stall_reason`].
+    fn stalled(&self, now: Instant) -> Option<String> {
+        stall_reason(
+            now.saturating_duration_since(self.started),
+            self.clock.since_last(now),
+        )
+    }
 }
 
 struct Engine {
@@ -918,6 +931,7 @@ impl Engine {
         for (camera, generation, reason) in stalled {
             self.on_sub_failure(camera, generation, &format!("watchdog: {reason}"));
         }
+        self.check_main_stall(now);
         self.reset_healthy_backoffs(now);
         self.log_debug_counts();
     }
@@ -1027,9 +1041,13 @@ impl Engine {
             }
         };
         branch.set_rect(full(self.display), Z_MAIN);
+        let clock = BufferClock::new(self.epoch);
+        let probe_clock = clock.clone();
         let tx = self.internal.clone();
-        branch.on_first_buffer(move || {
-            let _ = tx.try_send(Internal::MainFirstBuffer { generation });
+        branch.on_buffer(move || {
+            if probe_clock.mark() {
+                let _ = tx.try_send(Internal::MainFirstBuffer { generation });
+            }
         });
         let tx = self.internal.clone();
         branch.on_caps_size(move |width, height| {
@@ -1059,6 +1077,8 @@ impl Engine {
             generation,
             branch,
             shown: false,
+            started: Instant::now(),
+            clock,
         });
     }
 
@@ -1077,6 +1097,26 @@ impl Engine {
         self.stats.main_failures.fetch_add(1, Ordering::Relaxed);
         self.place_slot(camera);
         self.update_stats();
+    }
+
+    /// A main stream that never delivers a first frame, or stops delivering
+    /// without an error, would freeze the top layer: drop back to the
+    /// stretched sub. Called only while the output-stall guard lets camera
+    /// checks run.
+    fn check_main_stall(&mut self, now: Instant) {
+        let Some(main) = self.main.as_ref() else {
+            return;
+        };
+        let Some(reason) = main.stalled(now) else {
+            return;
+        };
+        let cam = &self.config.cameras[main.camera];
+        tracing::warn!(
+            camera = %cam.name,
+            url = %redact_url(&cam.main_url),
+            "main stream stalled (watchdog: {reason}); keeping the stretched sub stream"
+        );
+        self.fail_main();
     }
 
     fn on_main_error(&mut self, camera: CameraId, bin: &gst::Object) {
