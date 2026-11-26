@@ -3,13 +3,22 @@ name = "camwall"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+name = "camwall"
+path = "src/lib.rs"
+
 [[bin]]
 name = "camwall"
 path = "src/main.rs"
 
 [dependencies]
 gstreamer = "0.24"
+glib = "0.21"
+async-channel = "2"
 camwall-core = { path = "../core" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
