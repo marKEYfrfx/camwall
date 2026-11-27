@@ -95,6 +95,12 @@ fn caps_media(caps: &gst::CapsRef) -> Option<String> {
 
 /// Create an `rtspsrc` (TCP, 200 ms latency) whose video pad links to `sink`.
 ///
+/// The jitterbuffer queue is unbounded: if the branch downstream blocks,
+/// packets pile up there and the wall drifts behind live. The leaky queue
+/// before the mixer keeps it draining. `drop-on-latency` is deliberately
+/// not set: it drops packets mid-frame on NVR bursts, leaving nothing
+/// decodable until the next keyframe and tripping the stall watchdog.
+///
 /// Only video streams are set up: cameras and NVRs also offer audio, and over
 /// TCP an unlinked audio pad stops rtspsrc with `not-linked`. If the server
 /// restarts its stream (a new SSRC, so a new rtspsrc pad), the new pad
@@ -155,6 +161,23 @@ fn configure_decoder(dec: &gst::Element) {
     if dec.find_property("qos").is_some() {
         dec.set_property("qos", false);
     }
+}
+
+/// A one-frame `queue` that drops the oldest frame when full. Placed last in
+/// a camera branch, just before the mixer, so the branch never waits on the
+/// mixer: a stall in the mixer or sink costs a dropped frame instead of
+/// lasting lag. Not right after the decoder: there it changed how long the
+/// decoder's upload buffers stay in use, and tiles flashed each other's
+/// pictures.
+fn make_leaky_queue() -> Result<gst::Element, glib::BoolError> {
+    let q = gst::ElementFactory::make("queue")
+        .name("latest")
+        .property("max-size-buffers", 1u32)
+        .property("max-size-bytes", 0u32)
+        .property("max-size-time", 0u64)
+        .build()?;
+    set_by_str(&q, "leaky", "downstream")?;
+    Ok(q)
 }
 
 fn make(factory: &str, name: &str) -> Result<gst::Element, glib::BoolError> {
@@ -311,6 +334,9 @@ impl CameraBranch {
         }
         chain.push(make("glupload", "upload")?);
         chain.push(make("glcolorconvert", "convert")?);
+        if parser_src.is_some() {
+            chain.push(make_leaky_queue()?);
+        }
         Self::assemble(pipeline, mixer, camera, stream, bin, chain, parser_src)
     }
 
@@ -332,7 +358,7 @@ impl CameraBranch {
         let last_src = chain
             .last()
             .and_then(|e| e.static_pad("src"))
-            .ok_or_else(|| glib::bool_error!("glcolorconvert has no src pad"))?;
+            .ok_or_else(|| glib::bool_error!("last branch element has no src pad"))?;
         let ghost = gst::GhostPad::builder_with_target(&last_src)?
             .name("src")
             .build();
