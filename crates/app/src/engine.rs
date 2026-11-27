@@ -46,6 +46,11 @@ use camwall_core::video::watchdog::{
 pub const ENGINE_THREAD: &str = "camwall-video";
 const MAX_TILES: usize = 4;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Wait before probing main streams, so the grid's sub-streams connect first
+/// instead of competing with the probes at the camera or NVR.
+const PROBE_DELAY: Duration = Duration::from_secs(20);
+/// Composed output frame rate.
+const OUTPUT_FPS: u32 = 15;
 const WATCHDOG_PERIOD: Duration = Duration::from_secs(1);
 /// With `CAMWALL_DEBUG_COUNTS=1`, log element counts every this many ticks.
 const DEBUG_COUNTS_TICKS: u64 = 5;
@@ -422,8 +427,10 @@ impl Engine {
             .map_err(|e| err("glvideomixer background", e))?;
         // Pin the output to the display size; otherwise the mixer sizes its
         // output to the bounding box of the inputs (wrong for 2-3 cameras).
+        // A fixed output rate: cameras report bogus frame rates (Reolink NVRs
+        // claim 240 fps), and a variable-rate live mixer stalls its inputs.
         let caps: gst::Caps = format!(
-            "video/x-raw(memory:GLMemory),width={},height={}",
+            "video/x-raw(memory:GLMemory),width={},height={},framerate={OUTPUT_FPS}/1",
             display.0, display.1
         )
         .parse()
@@ -433,16 +440,46 @@ impl Engine {
             .property("caps", &caps)
             .build()
             .map_err(|e| err("cannot create capsfilter", e))?;
-        let sink = gst::ElementFactory::make("glimagesink")
-            .name("sink")
-            .property("sync", false)
-            .build()
-            .map_err(|e| err("cannot create glimagesink", e))?;
-        pipeline
-            .add_many([&mixer, &out_caps, &sink])
-            .map_err(|e| err("cannot assemble pipeline", e))?;
-        gst::Element::link_many([&mixer, &out_caps, &sink])
-            .map_err(|e| err("cannot link mixer to sink", e))?;
+        // Default output: download the composed frame and show it with kmssink
+        // on an explicit 8-bit BGRx plane. glimagesink on GBM picks a 10-bit
+        // EGL config on the Pi 4 that the scanout reads as 8-bit, which turns
+        // mid-tones into psychedelic colour bands. CAMWALL_SINK=gl keeps
+        // glimagesink for testing inside a desktop (Wayland) session.
+        if std::env::var("CAMWALL_SINK").as_deref() != Ok("gl") {
+            let download = gst::ElementFactory::make("gldownload")
+                .name("download")
+                .build()
+                .map_err(|e| err("cannot create gldownload", e))?;
+            let rgb: gst::Caps = "video/x-raw,format=BGRx"
+                .parse()
+                .map_err(|e| err("kms caps", e))?;
+            let kms_caps = gst::ElementFactory::make("capsfilter")
+                .name("kmscaps")
+                .property("caps", &rgb)
+                .build()
+                .map_err(|e| err("cannot create capsfilter", e))?;
+            let sink = gst::ElementFactory::make("kmssink")
+                .name("sink")
+                .property("sync", false)
+                .build()
+                .map_err(|e| err("cannot create kmssink", e))?;
+            pipeline
+                .add_many([&mixer, &out_caps, &download, &kms_caps, &sink])
+                .map_err(|e| err("cannot assemble pipeline", e))?;
+            gst::Element::link_many([&mixer, &out_caps, &download, &kms_caps, &sink])
+                .map_err(|e| err("cannot link mixer to sink", e))?;
+        } else {
+            let sink = gst::ElementFactory::make("glimagesink")
+                .name("sink")
+                .property("sync", false)
+                .build()
+                .map_err(|e| err("cannot create glimagesink", e))?;
+            pipeline
+                .add_many([&mixer, &out_caps, &sink])
+                .map_err(|e| err("cannot assemble pipeline", e))?;
+            gst::Element::link_many([&mixer, &out_caps, &sink])
+                .map_err(|e| err("cannot link mixer to sink", e))?;
+        }
 
         let epoch = Instant::now();
         let output_clock = BufferClock::new(epoch);
@@ -1262,7 +1299,8 @@ impl Engine {
         }
     }
 
-    /// Probe every camera's main stream once on a background thread.
+    /// Probe every camera's main stream once, one at a time, on a background
+    /// thread that starts after [`PROBE_DELAY`].
     fn start_probes(&self) {
         let targets: Vec<_> = self
             .config
@@ -1276,6 +1314,7 @@ impl Engine {
         let spawned = std::thread::Builder::new()
             .name("camwall-probe".into())
             .spawn(move || {
+                std::thread::sleep(PROBE_DELAY);
                 for (camera, url, codec) in targets {
                     let result = probe_main(&url, codec, PROBE_TIMEOUT);
                     if tx.try_send(Internal::Probe { camera, result }).is_err() {

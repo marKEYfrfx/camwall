@@ -18,24 +18,18 @@ The Pi pretends to be WeMo smart plugs. Newer Echo models sometimes don't find t
 
 If nothing appears, check that the Echo and the Pi are on the same network (not a guest Wi-Fi), then report back. The fallback is Philips Hue emulation, which needs new work.
 
-## 2. Decode capacity with your real cameras
+## 2. Decode capacity with your real cameras (done 2026-11-26)
 
-1. On the Pi: `sudo apt install gstreamer1.0-tools`.
-2. Run the probe with four sub-stream URLs and one main-stream URL:
-   ```bash
-   WIDTH=1600 HEIGHT=900 ./spikes/decode-probe.sh <sub1> <sub2> <sub3> <sub4> <main>
-   ```
-   Add `CODEC_MAIN=h265` if that main stream is H.265.
-3. Pass: smooth video, total CPU under 50%, under 75 °C after 5 minutes, and `throttled=0x0`. Write the results into the comment block at the top of the script.
-4. Check that the exact decoder → label chain negotiates, since camwall puts a text label on each grid tile:
-   ```bash
-   gst-launch-1.0 -v rtspsrc location="<sub1>" protocols=tcp latency=200 ! rtph264depay ! h264parse ! v4l2h264dec ! textoverlay text=test ! glupload ! glimagesink
-   ```
-   Pass: video with "test" in the corner. A `not-negotiated` error means the label needs a `v4l2convert` in front of it. Report back if you see that.
+Tested with four RLC-510A cameras through a Reolink NVR. Findings, all fixed in the code:
 
-## 3. Screen resolution
+- The Pi's hardware H.264 decoder deadlocks on the NVR's streams (High profile, level 5.1) because GStreamer gives it too few buffers. camwall now decodes in software: four 640×480 sub-streams use about a quarter of the Pi's CPU.
+- The 2560×1920 main streams are too big, so full screen shows the sub stream enlarged.
+- glimagesink without a desktop drew in a 10-bit colour format the screen read as 8-bit (psychedelic colours). camwall now shows the grid through kmssink.
+- The NVR sends audio, which stalled video until camwall stopped requesting it.
 
-The Pi reports 1920×1080 as the monitor's preferred mode, but you said the screen is 1600×900. If it's really a 1600×900 panel, set `output = { width = 1600, height = 900 }` in `/etc/camwall/config.toml`.
+## 3. Screen resolution (done 2026-11-26)
+
+The monitor (Acer, 1600×900) sends corrupt EDID, so the Pi fell back to 1024×768. Fixed by adding `video=HDMI-A-1:1600x900@60D` to `/boot/firmware/cmdline.txt`. The config sets `output = { width = 1600, height = 900 }`.
 
 ## 4. Install
 

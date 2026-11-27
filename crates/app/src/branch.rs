@@ -57,11 +57,16 @@ pub fn parse_bin_name(name: &str) -> Option<(CameraId, Stream)> {
     Some((idx.parse().ok()?, stream))
 }
 
-/// Depayloader, parser and hardware decoder factory names for a codec.
+/// Depayloader, parser and decoder factory names for a codec.
+///
+/// Decoding is in software (gst-libav). The Pi 4's V4L2 hardware decoder gets
+/// too few capture buffers from GStreamer for streams that use deep reference
+/// lists (Reolink NVRs send High profile, level 5.1), and deadlocks after a few
+/// frames. Software decoding of 640×480 sub-streams is cheap on a Pi 4.
 pub(crate) fn codec_elements(codec: Codec) -> (&'static str, &'static str, &'static str) {
     match codec {
-        Codec::H264 => ("rtph264depay", "h264parse", "v4l2h264dec"),
-        Codec::H265 => ("rtph265depay", "h265parse", "v4l2slh265dec"),
+        Codec::H264 => ("rtph264depay", "h264parse", "avdec_h264"),
+        Codec::H265 => ("rtph265depay", "h265parse", "avdec_h265"),
     }
 }
 
@@ -81,8 +86,19 @@ pub(crate) fn set_by_str(
     Ok(())
 }
 
+/// The `media` field of an RTSP stream's caps (`video`, `audio`, …).
+fn caps_media(caps: &gst::CapsRef) -> Option<String> {
+    caps.structure(0)
+        .and_then(|s| s.get::<&str>("media").ok())
+        .map(str::to_owned)
+}
+
 /// Create an `rtspsrc` (TCP, 200 ms latency) whose video pad links to `sink`.
-/// Audio and other non-video pads are left unlinked.
+///
+/// Only video streams are set up: cameras and NVRs also offer audio, and over
+/// TCP an unlinked audio pad stops rtspsrc with `not-linked`. If the server
+/// restarts its stream (a new SSRC, so a new rtspsrc pad), the new pad
+/// replaces the old one on `sink`.
 pub(crate) fn make_rtspsrc(url: &str, sink: &gst::Pad) -> Result<gst::Element, glib::BoolError> {
     let src = gst::ElementFactory::make("rtspsrc")
         .name("src")
@@ -90,20 +106,23 @@ pub(crate) fn make_rtspsrc(url: &str, sink: &gst::Pad) -> Result<gst::Element, g
         .property("latency", 200u32)
         .build()?;
     set_by_str(&src, "protocols", "tcp")?;
+    src.connect("select-stream", false, |args| {
+        let caps = args.get(2).and_then(|v| v.get::<gst::Caps>().ok());
+        let video = caps.as_deref().and_then(caps_media).as_deref() == Some("video");
+        Some(video.to_value())
+    });
     let sink = sink.downgrade();
     src.connect_pad_added(move |_, pad| {
         let Some(sink) = sink.upgrade() else { return };
-        if sink.is_linked() {
-            return;
-        }
         let caps = pad.current_caps().unwrap_or_else(|| pad.query_caps(None));
-        let media = caps
-            .structure(0)
-            .and_then(|s| s.get::<&str>("media").ok())
-            .map(str::to_owned);
+        let media = caps_media(&caps);
         if media.as_deref() != Some("video") {
             tracing::debug!(pad = %pad.name(), ?media, "ignoring non-video rtspsrc pad");
             return;
+        }
+        if let Some(old) = sink.peer() {
+            tracing::debug!(old = %old.name(), new = %pad.name(), "server restarted its stream; relinking");
+            let _ = old.unlink(&sink);
         }
         if let Err(e) = pad.link(&sink) {
             tracing::warn!(pad = %pad.name(), "cannot link rtspsrc video pad: {e:?}");
@@ -128,6 +147,14 @@ pub(crate) fn on_caps_size_of(pad: &gst::Pad, f: impl Fn(u32, u32) + Send + Sync
         }
         gst::PadProbeReturn::Ok
     });
+}
+
+/// Never drop frames for QoS: on a live wall a late frame beats a frozen tile,
+/// and QoS dropping starved branches into watchdog failures under KMS.
+fn configure_decoder(dec: &gst::Element) {
+    if dec.find_property("qos").is_some() {
+        dec.set_property("qos", false);
+    }
 }
 
 fn make(factory: &str, name: &str) -> Result<gst::Element, glib::BoolError> {
@@ -257,6 +284,7 @@ impl CameraBranch {
             let depay = make(depay_f, "depay")?;
             let parse = make(parse_f, "parse")?;
             let dec = make(dec_f, "dec")?;
+            configure_decoder(&dec);
             let depay_sink = depay
                 .static_pad("sink")
                 .ok_or_else(|| glib::bool_error!("{depay_f} has no sink pad"))?;

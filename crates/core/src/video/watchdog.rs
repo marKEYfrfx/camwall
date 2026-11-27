@@ -7,8 +7,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// How long a new branch may take to deliver its first buffer.
-pub const FIRST_BUFFER_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a new branch may take to deliver its first buffer. Generous,
+/// because a stream can only start at a keyframe and NVRs are slow to set up
+/// several streams at once.
+pub const FIRST_BUFFER_TIMEOUT: Duration = Duration::from_secs(20);
 /// How long a branch (or the mixer output) that has delivered buffers may
 /// then go silent.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(5);
@@ -147,8 +149,8 @@ mod tests {
 
     #[test]
     fn new_branch_gets_first_buffer_grace() {
-        assert_eq!(stall_reason(s(9.9), None), None);
-        assert!(stall_reason(s(10.1), None).is_some());
+        assert_eq!(stall_reason(s(19.9), None), None);
+        assert!(stall_reason(s(20.1), None).is_some());
     }
 
     #[test]

@@ -11,7 +11,7 @@ Type=notify
 WatchdogSec=30
 User=camwall
 SupplementaryGroups=video render
-Environment=GST_GL_WINDOW=gbm
+# GL only composes the grid off-screen; kmssink owns the display.
 Environment=GST_GL_PLATFORM=egl
 Environment=GST_GL_API=gles2
 ExecStart=/usr/local/bin/camwall

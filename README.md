@@ -2,7 +2,7 @@
 
 camwall turns a Raspberry Pi 4 into a camera wall. It shows up to four Reolink cameras in a 2x2 grid on a screen attached to the Pi. Say "Alexa, turn on the Driveway Camera" and that camera goes full screen. After a timeout, or when you turn it off, the wall returns to the grid.
 
-It is a Rust program that decodes RTSP streams with GStreamer and draws straight to the display (KMS), with no desktop needed. Alexa support is a built-in WeMo emulation, so no skill, cloud account or extra hardware is involved.
+It is a Rust program that decodes RTSP streams with GStreamer, composes the grid on the GPU, and shows it straight on the display (KMS), with no desktop needed. Alexa support is a built-in WeMo emulation, so no skill, cloud account or extra hardware is involved.
 
 ## Requirements
 
@@ -44,8 +44,9 @@ The `camwall` system user is created by the deploy script.
 In the Reolink app or web UI, for each camera:
 
 1. Turn on RTSP (Settings, Network, Advanced, Server Settings).
-2. Set the main stream to 1080p, H.264. Keep the sub stream on H.264 too.
-3. Test the URL from your PC before putting it in the config:
+2. Sub stream (called Fluent): keep 640x480, H.264. Give every camera the same frame rate (10 or 15 fps), and set the I-frame interval to the lowest option (1x). A stream can only start at a keyframe, so a short interval makes cameras appear and recover faster.
+3. Main stream (called Clear): 1080p H.264 if the camera offers it. camwall decodes in software, and main streams above 1080p (5 MP cameras such as the RLC-510A) are too heavy, so full screen then shows the sub stream enlarged.
+4. Test the URL from your PC before putting it in the config:
 
    ```
    ffplay rtsp://admin:PASSWORD@192.168.1.50:554/h264Preview_01_main
@@ -53,7 +54,7 @@ In the Reolink app or web UI, for each camera:
 
    VLC works too (Media, Open Network Stream).
 
-Reolink paths are `/h264Preview_01_sub` and `/h264Preview_01_main`. If a camera only does H.265 on its main stream, use `/h265Preview_01_main` and set `main_codec = "h265"` in the config.
+Reolink paths are `/h264Preview_01_sub` and `/h264Preview_01_main`. With a Reolink NVR, use the NVR's address and change `01` to the camera's channel (`02`, `03`, …). If a camera only does H.265 on its main stream, use `/h265Preview_01_main` and set `main_codec = "h265"` in the config.
 
 ## Building
 
@@ -120,7 +121,9 @@ If you rename a camera in the config, run discovery again.
 
 ## Troubleshooting
 
-**Black screen.** The desktop is probably still running. Check `systemctl get-default`. It must say `multi-user.target`. If it says `graphical.target`, run the `set-default` step from Pi setup and reboot. Also read the logs. If the picture is the wrong size, set the screen size with `output = { width = 1920, height = 1080 }` in the config. If the logs show GL or display errors and nothing appears, GStreamer may have picked the wrong DRM card. Add `Environment=GST_GL_GBM_DRM_DEVICE=/dev/dri/card1` to the unit (`sudo systemctl edit camwall`, under `[Service]`), then restart. Try `card0` if `card1` does not help.
+**Black screen.** The desktop is probably still running and holding the display (the logs then show kmssink failing with "Device or resource busy"). Check `systemctl get-default`. It must say `multi-user.target`. If it says `graphical.target`, run the `set-default` step from Pi setup and reboot. Also read the logs. If the picture is the wrong size, set the screen size with `output = { width = 1920, height = 1080 }` in the config.
+
+**The Pi runs at 1024x768 or the wrong resolution.** The monitor isn't sending valid identity data (EDID); the kernel log says "EDID has corrupt header". Cheap cables, adapters and HDMI switches cause this. Force the mode by adding `video=HDMI-A-1:1600x900@60D` (your monitor's resolution) to the end of the single line in `/boot/firmware/cmdline.txt`, then reboot.
 
 **A camera tile says "reconnecting".** camwall retries with backoff. Check that the URL works with `ffplay` from another machine, that the codec in the config matches the camera's stream, that RTSP is enabled on the camera, and that the password is right.
 
@@ -149,8 +152,9 @@ Two examples help on real hardware (run them on the Pi, or build them with `scri
 - `video_smoke [config.toml] [--hold <secs>]` - shows the grid and cycles grid and full-screen views 50 times, checking that no pipeline elements leak. Without a config it uses test patterns. With `--hold` it just shows the grid for that long and logs stats each second.
 - `alexa_probe <CameraName>...` - pretends to be the WeMo devices for those names and logs every on/off event it receives. Use it to check Alexa discovery without running the full app.
 
-Two environment variables help when testing the app itself:
+Three environment variables help when testing the app itself:
 
+- `CAMWALL_SINK=gl` - draws with `glimagesink` instead of `kmssink`, so camwall (or `video_smoke`) can run as a window inside a desktop session. Set `XDG_RUNTIME_DIR` and `WAYLAND_DISPLAY` to the desktop's values too. Don't use it for the real wall: on the Pi 4 without a desktop, glimagesink picks a 10-bit colour format the display reads as 8-bit, and camera video turns into colour bands.
 - `CAMWALL_FAULT=sink-error` - for testing only. About 5 seconds after the pipeline starts, it posts a GStreamer error as if from the video sink. This drives the real fatal path: the error is logged and the process exits with code 1 without tearing down the pipeline, so systemd can restart it. camwall logs a warning at startup when this is set.
 - `CAMWALL_DEBUG_COUNTS=1` - logs pipeline element and mixer pad counts every 5 seconds.
 
