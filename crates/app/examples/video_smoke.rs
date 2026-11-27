@@ -40,6 +40,7 @@ fn builtin_config() -> Config {
         .collect();
     Config {
         fullscreen_timeout_secs: 120,
+        default_view: None,
         output: None,
         cameras,
     }

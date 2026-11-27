@@ -1,6 +1,7 @@
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
+use crate::controller::View;
 use crate::redact::{redact_in_text, redact_url};
 
 const MAX_CAMERAS: usize = 4;
@@ -42,6 +43,10 @@ fn default_timeout() -> u64 {
 pub struct Config {
     #[serde(default = "default_timeout")]
     pub fullscreen_timeout_secs: u64,
+    /// What the wall shows when idle: "grid" or a camera name. `None` is
+    /// the grid. Validated by [`parse`]; read it with [`Config::home_view`].
+    #[serde(default)]
+    pub default_view: Option<String>,
     #[serde(default)]
     pub output: Option<OutputSize>,
     #[serde(default, rename = "camera")]
@@ -81,6 +86,25 @@ pub enum ConfigError {
     TimeoutTooLarge(u64),
     #[error("output width and height must be greater than zero")]
     BadOutputSize,
+    #[error("default_view \"{0}\" is neither \"grid\" nor a camera name")]
+    BadDefaultView(String),
+}
+
+impl Config {
+    /// The home view named by `default_view`: the grid, or a camera full
+    /// screen. Unknown names (only possible if [`parse`] was skipped) are
+    /// the grid.
+    pub fn home_view(&self) -> View {
+        match self.default_view.as_deref().map(str::trim) {
+            None => View::Grid,
+            Some(v) if v.eq_ignore_ascii_case("grid") => View::Grid,
+            Some(v) => self
+                .cameras
+                .iter()
+                .position(|c| c.name.to_lowercase() == v.to_lowercase())
+                .map_or(View::Grid, View::Fullscreen),
+        }
+    }
 }
 
 fn url_ok(url: &str) -> bool {
@@ -132,6 +156,17 @@ pub fn parse(s: &str) -> Result<Config, ConfigError> {
     if let Some(o) = &config.output {
         if o.width == 0 || o.height == 0 {
             return Err(ConfigError::BadOutputSize);
+        }
+    }
+    if let Some(v) = &config.default_view {
+        let v = v.trim();
+        let known = v.eq_ignore_ascii_case("grid")
+            || config
+                .cameras
+                .iter()
+                .any(|c| c.name.to_lowercase() == v.to_lowercase());
+        if !known {
+            return Err(ConfigError::BadDefaultView(v.to_string()));
         }
     }
     Ok(config)
@@ -307,6 +342,29 @@ main_codec = "h265"
         assert!(
             err.to_string()
                 .starts_with("cannot read config file /nonexistent/camwall.toml: "),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn default_view_defaults_to_grid() {
+        assert_eq!(parse(ONE).unwrap().home_view(), View::Grid);
+        let c = parse(&format!("default_view = \"Grid\"\n{ONE}")).unwrap();
+        assert_eq!(c.home_view(), View::Grid);
+    }
+    #[test]
+    fn default_view_names_a_camera_ignoring_case() {
+        let src = format!(
+            "default_view = \" back porch \"\n{}",
+            two_named("Front Porch", "Back Porch")
+        );
+        assert_eq!(parse(&src).unwrap().home_view(), View::Fullscreen(1));
+    }
+    #[test]
+    fn rejects_unknown_default_view() {
+        let err = parse(&format!("default_view = \"Garage\"\n{ONE}")).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::BadDefaultView(ref v) if v == "Garage"),
             "{err}"
         );
     }

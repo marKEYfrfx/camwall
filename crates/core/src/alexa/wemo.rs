@@ -90,7 +90,8 @@ pub fn soap_response(req: &SoapRequest, state: bool) -> String {
 pub fn event_for(action: &DeviceAction, on: bool) -> Event {
     match (action, on) {
         (DeviceAction::Camera(id), true) => Event::ShowCamera(*id),
-        _ => Event::ShowGrid,
+        (DeviceAction::AllCameras, true) => Event::ShowGrid,
+        (_, false) => Event::ShowHome,
     }
 }
 
@@ -200,8 +201,8 @@ mod tests {
             Event::ShowCamera(1)
         );
         assert_eq!(event_for(&DeviceAction::AllCameras, true), Event::ShowGrid);
-        assert_eq!(event_for(&DeviceAction::Camera(1), false), Event::ShowGrid);
-        assert_eq!(event_for(&DeviceAction::AllCameras, false), Event::ShowGrid);
+        assert_eq!(event_for(&DeviceAction::Camera(1), false), Event::ShowHome);
+        assert_eq!(event_for(&DeviceAction::AllCameras, false), Event::ShowHome);
     }
 
     #[test]

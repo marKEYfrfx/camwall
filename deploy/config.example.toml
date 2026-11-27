@@ -3,9 +3,14 @@
 #
 # Fields
 # ------
-# fullscreen_timeout_secs  How long a camera stays full screen after Alexa
-#                          selects it, before the wall returns to the 2x2 grid.
-#                          From 1 to 86400 (one day). Default: 120.
+# default_view             What the wall shows when idle: "grid" (the 2x2
+#                          grid) or a camera name, shown full screen.
+#                          Default: "grid".
+# fullscreen_timeout_secs  How long any other view (another camera, or the
+#                          grid when default_view is a camera) stays up after
+#                          Alexa selects it, before the wall returns to
+#                          default_view. From 1 to 86400 (one day).
+#                          Default: 120.
 # output                   Optional. Screen size in pixels (width and height
 #                          greater than 0). By default it is detected from the
 #                          connected display. Set it only if detection picks
@@ -32,6 +37,7 @@
 # Replace CHANGEME with the camera's password and 192.168.1.X with its address.
 # Avoid special characters like @ : / in the password, or percent-encode them.
 
+default_view = "grid"
 fullscreen_timeout_secs = 120
 
 # Screen size is detected from the display by default. Uncomment to force it:

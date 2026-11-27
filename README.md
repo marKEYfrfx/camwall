@@ -1,6 +1,6 @@
 # camwall
 
-camwall turns a Raspberry Pi 4 into a camera wall. It shows up to four Reolink cameras in a 2x2 grid on a screen attached to the Pi. Say "Alexa, turn on the Driveway Camera" and that camera goes full screen. After a timeout, or when you turn it off, the wall returns to the grid.
+camwall turns a Raspberry Pi 4 into a camera wall. It shows up to four Reolink cameras in a 2x2 grid on a screen attached to the Pi. Say "Alexa, turn on the Driveway Camera" and that camera goes full screen. After a timeout, or when you turn it off, the wall returns to the grid (or to a camera you choose as the default view).
 
 It is a Rust program that decodes RTSP streams with GStreamer, composes the grid on the GPU, and shows it straight on the display (KMS), with no desktop needed. Alexa support is a built-in WeMo emulation, so no skill, cloud account or extra hardware is involved.
 
@@ -111,9 +111,12 @@ Passwords in camera URLs are masked in the logs. The service starts on boot and 
 
 Behaviour:
 
-- Turn a camera on: it goes full screen. It returns to the grid after `fullscreen_timeout_secs` (default 120), or sooner if the camera stays offline for 10 seconds.
-- Turn a camera off: back to the grid.
-- Turn "All Cameras" on or off: back to the grid.
+The wall rests on its default view: the grid, or one camera full screen if `default_view` names it in the config.
+
+- Turn a camera on: it goes full screen. It returns to the default view after `fullscreen_timeout_secs` (default 120), or sooner if the camera stays offline for 10 seconds.
+- Turn "All Cameras" on: the grid. If the default view is a camera, it returns to that camera after the same timeout.
+- Turn any camera, or "All Cameras", off: back to the default view.
+- If the default camera itself stays offline for 10 seconds, the grid shows and that camera is tried again after the timeout.
 
 For natural phrases, make an Alexa Routine: When "you say: show the driveway", Action: Smart Home, "Driveway Camera", Power On. Make another for "show all cameras" that switches "All Cameras" on.
 

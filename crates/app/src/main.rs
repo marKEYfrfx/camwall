@@ -63,9 +63,14 @@ async fn run() -> i32 {
     );
 
     let (event_tx, event_rx) = mpsc::channel::<Event>(32);
-    let (view_tx, view_rx) = watch::channel(View::Grid);
+    let home = cfg.home_view();
+    let (view_tx, view_rx) = watch::channel(home);
 
-    let controller = Controller::new(Duration::from_secs(cfg.fullscreen_timeout_secs));
+    let controller = Controller::with_home(
+        Duration::from_secs(cfg.fullscreen_timeout_secs),
+        home,
+        tokio::time::Instant::now(),
+    );
     tokio::spawn(run_controller(controller, event_rx, view_tx));
     tokio::spawn(run_bridge(
         devices(&cfg.cameras, ALEXA_BASE_PORT),
